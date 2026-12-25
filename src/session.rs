@@ -746,6 +746,11 @@ struct ActiveStreamGroup {
     channels: Vec<u8>,
 }
 
+struct PendingPchActivation {
+    display_id: u64,
+    deadline: tokio::time::Instant,
+}
+
 /// Manages a single connected PICO XR headset over TCP or USB.
 pub struct PeerSession {
     session_id: u64,
@@ -762,7 +767,8 @@ pub struct PeerSession {
     pch_requested_by_pc: bool,
     /// Timestamp when the current PCH reverse-control handover started (grace period against initial edge hover).
     pch_activated_at: Option<Instant>,
-    pch_activation_deadline: Option<tokio::time::Instant>,
+    pending_pch_activation: Option<PendingPchActivation>,
+    pch_retry_after: Option<tokio::time::Instant>,
     /// True once the HMD cursor has exited the PC desktop window (`HOVER_EXIT` or `inDisplayRegion=false`).
     pch_left_pc_window: bool,
     stop_rx: Option<watch::Receiver<bool>>,
@@ -890,7 +896,8 @@ impl PeerSession {
             pch_input_rx: None,
             pch_requested_by_pc: false,
             pch_activated_at: None,
-            pch_activation_deadline: None,
+            pending_pch_activation: None,
+            pch_retry_after: None,
             pch_left_pc_window: false,
             stop_rx,
             clipboard_rx: None,
@@ -1375,7 +1382,7 @@ impl PeerSession {
                 } => {
                     match pinp {
                         Ok(ev) => {
-                            if self.app_connected && self.pch_requested_by_pc && self.pch_activation_deadline.is_none() {
+                            if self.app_connected && self.pch_requested_by_pc && self.pending_pch_activation.is_none() {
                                 let _ = self.send_switch_notify(event_types::INPUT_DEVICE_EVENT, &ev).await;
                             }
                         }
@@ -1395,8 +1402,8 @@ impl PeerSession {
                     }
                 }
                 _ = async {
-                    match self.pch_activation_deadline {
-                        Some(at) => tokio::time::sleep_until(at).await,
+                    match &self.pending_pch_activation {
+                        Some(pending) => tokio::time::sleep_until(pending.deadline).await,
                         None => std::future::pending::<()>().await,
                     }
                 } => {
@@ -1678,6 +1685,14 @@ impl PeerSession {
         }
     }
 
+    fn cancel_pending_pch_activation(&mut self) {
+        if self.pending_pch_activation.take().is_some() {
+            // The headset ACK carries no request or display ID. Give it a confirmation
+            // window to arrive while there is no new handover it could be mistaken for.
+            self.pch_retry_after = Some(tokio::time::Instant::now() + PCH_CONFIRM_TIMEOUT);
+        }
+    }
+
     /// Unconditionally return PCH mouse/keyboard control back to the Linux desktop
     /// (e.g. before a KDE Wayland portal dialog pops up so the user can interact with it).
     async fn force_release_pch_to_pc(&mut self) {
@@ -1687,7 +1702,7 @@ impl PeerSession {
         let was_active = self.pch_requested_by_pc;
         self.pch_requested_by_pc = false;
         self.pch_activated_at = None;
-        self.pch_activation_deadline = None;
+        self.cancel_pending_pch_activation();
         self.pch_left_pc_window = false;
         if let Some(st) = &self.status
             && let Ok(mut guard) = st.write()
@@ -1696,7 +1711,7 @@ impl PeerSession {
         }
         if was_active {
             let req_ev = PchRequestEvent {
-                cursor_screen_object_id: self.primary_pch_display().unwrap_or_default(),
+                cursor_screen_object_id: self.primary_pch_display().unwrap_or(1),
                 mouse_position_x: 0.5,
                 mouse_position_y: 0.5,
                 active: false,
@@ -1713,10 +1728,11 @@ impl PeerSession {
 
     fn release_pch_on_disconnect(&mut self) {
         self.input.release_buttons();
+        self.pch_retry_after = None;
         if self.pch_requested_by_pc {
             self.pch_requested_by_pc = false;
             self.pch_activated_at = None;
-            self.pch_activation_deadline = None;
+            self.pending_pch_activation = None;
             self.pch_left_pc_window = false;
             if let Some(st) = &self.status
                 && let Ok(mut guard) = st.write()
@@ -1749,10 +1765,66 @@ impl PeerSession {
         }
     }
 
+    async fn request_pch_handover(
+        &mut self,
+        request: PchRequestEvent,
+        target_visible: bool,
+    ) -> anyhow::Result<()> {
+        if !self.app_connected {
+            return Ok(());
+        }
+        if request.active {
+            if self.connect10()
+                || !self.cfg.pch_enabled
+                || self.portal_dialog_active()
+                || !target_visible
+                || self
+                    .pch_retry_after
+                    .is_some_and(|until| tokio::time::Instant::now() < until)
+            {
+                self.force_release_pch_to_pc().await;
+                return Ok(());
+            }
+            if self.pch_requested_by_pc {
+                return Ok(());
+            }
+            self.input.release_buttons();
+            self.pending_pch_activation = Some(PendingPchActivation {
+                display_id: request.cursor_screen_object_id,
+                deadline: tokio::time::Instant::now() + PCH_CONFIRM_TIMEOUT,
+            });
+            self.pch_retry_after = None;
+        } else {
+            self.cancel_pending_pch_activation();
+        }
+
+        self.pch_requested_by_pc = request.active;
+        self.pch_activated_at = None;
+        self.pch_left_pc_window = false;
+        self.send_switch_notify(event_types::PCH_REQUEST, &request)
+            .await?;
+        if !request.active {
+            self.release_hmd_input_device().await;
+        }
+        if let Some(st) = &self.status
+            && let Ok(mut guard) = st.write()
+        {
+            guard.pch_active = false;
+        }
+        info!(
+            active = request.active,
+            display_id = request.cursor_screen_object_id,
+            pos_x = request.mouse_position_x,
+            pos_y = request.mouse_position_y,
+            "sent PCHRequestEvent to HMD"
+        );
+        Ok(())
+    }
+
     async fn return_pch_cursor_to_pc(&mut self, display_id: &str, norm_x: f32, norm_y: f32) {
         self.pch_requested_by_pc = false;
         self.pch_activated_at = None;
-        self.pch_activation_deadline = None;
+        self.cancel_pending_pch_activation();
         self.pch_left_pc_window = false;
 
         let target = display_id
@@ -1765,9 +1837,7 @@ impl PeerSession {
             (0.5, 0.5)
         };
         let req_ev = PchRequestEvent {
-            cursor_screen_object_id: target
-                .or_else(|| self.primary_pch_display())
-                .unwrap_or_default(),
+            cursor_screen_object_id: target.or_else(|| self.primary_pch_display()).unwrap_or(1),
             mouse_position_x: request_x,
             mouse_position_y: request_y,
             active: false,
@@ -1881,48 +1951,16 @@ impl PeerSession {
                     "sent PCHEnableEvent (mouse/keyboard sharing) to HMD"
                 );
             }
-            TrackingControlCmd::SetPchActive {
-                active,
-                show_cursor: _,
-            } => {
-                if !self.app_connected {
-                    return Ok(());
-                }
+            TrackingControlCmd::SetPchActive { active, .. } => {
                 let main_display_id = self.primary_pch_display();
-                if active
-                    && (self.connect10()
-                        || !self.cfg.pch_enabled
-                        || self.portal_dialog_active()
-                        || main_display_id.is_none())
-                {
-                    self.force_release_pch_to_pc().await;
-                    return Ok(());
-                }
-                if active {
-                    self.input.release_buttons();
-                }
-                self.pch_requested_by_pc = active;
-                self.pch_activated_at = None;
-                self.pch_activation_deadline =
-                    active.then(|| tokio::time::Instant::now() + PCH_CONFIRM_TIMEOUT);
-                self.pch_left_pc_window = false;
-                let req_ev = PchRequestEvent {
-                    cursor_screen_object_id: main_display_id.unwrap_or_default(),
+                let request = PchRequestEvent {
+                    cursor_screen_object_id: main_display_id.unwrap_or(1),
                     mouse_position_x: 1.0,
                     mouse_position_y: 0.5,
                     active,
                 };
-                self.send_switch_notify(event_types::PCH_REQUEST, &req_ev)
+                self.request_pch_handover(request, main_display_id.is_some())
                     .await?;
-                if !active {
-                    self.release_hmd_input_device().await;
-                }
-                if let Some(st) = &self.status
-                    && let Ok(mut guard) = st.write()
-                {
-                    guard.pch_active = false;
-                }
-                info!(active, ?main_display_id, "sent PCHRequestEvent to HMD");
             }
             TrackingControlCmd::SetPchRequest {
                 active,
@@ -1930,51 +1968,18 @@ impl PeerSession {
                 pos_x,
                 pos_y,
             } => {
-                if !self.app_connected {
-                    return Ok(());
-                }
                 let visible = self.pch_display_is_visible(display_id);
-                if active
-                    && (self.connect10()
-                        || !self.cfg.pch_enabled
-                        || self.portal_dialog_active()
-                        || !visible)
-                {
-                    self.force_release_pch_to_pc().await;
-                    return Ok(());
-                }
-                if active {
-                    self.input.release_buttons();
-                }
-                self.pch_requested_by_pc = active;
-                self.pch_activated_at = None;
-                self.pch_activation_deadline =
-                    active.then(|| tokio::time::Instant::now() + PCH_CONFIRM_TIMEOUT);
-                self.pch_left_pc_window = false;
-                let req_ev = PchRequestEvent {
+                let request = PchRequestEvent {
                     cursor_screen_object_id: if visible {
                         display_id
                     } else {
-                        self.primary_pch_display().unwrap_or_default()
+                        self.primary_pch_display().unwrap_or(1)
                     },
                     mouse_position_x: if visible { pos_x } else { 0.5 },
                     mouse_position_y: if visible { pos_y } else { 0.5 },
                     active,
                 };
-                self.send_switch_notify(event_types::PCH_REQUEST, &req_ev)
-                    .await?;
-                if !active {
-                    self.release_hmd_input_device().await;
-                }
-                if let Some(st) = &self.status
-                    && let Ok(mut guard) = st.write()
-                {
-                    guard.pch_active = false;
-                }
-                info!(
-                    active,
-                    display_id, pos_x, pos_y, "sent PCHRequestEvent to HMD"
-                );
+                self.request_pch_handover(request, visible).await?;
             }
             TrackingControlCmd::ReleasePchCapture { .. } => {
                 if self.pch_requested_by_pc && self.portal_dialog_active() {
@@ -3603,37 +3608,42 @@ impl PeerSession {
                     );
                     if ev.active {
                         if self.pch_requested_by_pc {
-                            // Complete the official 3-way PCH handshake:
-                            // 1. PC -> HMD: PCHRequestEvent(active=true) -> HMD enters PREPARE
-                            // 2. HMD -> PC: PCHActiveEvent(active=true)
-                            // 3. PC -> HMD: PCHActiveEvent(active=true) -> HMD calls readyInputStreaming() -> ACTIVE!
+                            let waited_ms = if let Some(pending) = &self.pending_pch_activation {
+                                let now = tokio::time::Instant::now();
+                                if now >= pending.deadline
+                                    || !self.pch_display_is_visible(pending.display_id)
+                                {
+                                    self.force_release_pch_to_pc().await;
+                                    return Ok(());
+                                }
+                                Some(pch_confirm_wait(pending.deadline, now).as_millis() as u64)
+                            } else {
+                                None
+                            };
+
+                            // This also lets the headset retry its ACK if it missed our reply.
                             let confirm = PchActiveEvent {
                                 active: true,
                                 show_cursor: false,
                             };
                             self.send_switch_notify(event_types::PCH_ACTIVE, &confirm)
                                 .await?;
-                            let waited_ms = self.pch_activation_deadline.take().map(|at| {
-                                pch_confirm_wait(at, tokio::time::Instant::now()).as_millis() as u64
-                            });
-                            self.pch_activated_at = Some(Instant::now());
-                            info!(
-                                ?waited_ms,
-                                "confirmed PCH activation (PCHActiveEvent active=true -> HMD readyInputStreaming)"
-                            );
-                            if let Some(st) = &self.status
-                                && let Ok(mut guard) = st.write()
-                            {
-                                guard.pch_active = true;
+
+                            if let Some(waited_ms) = waited_ms {
+                                self.pending_pch_activation = None;
+                                self.pch_activated_at = Some(Instant::now());
+                                if let Some(st) = &self.status
+                                    && let Ok(mut guard) = st.write()
+                                {
+                                    guard.pch_active = true;
+                                }
+                                info!(waited_ms, "confirmed PCH activation");
                             }
                         } else {
-                            // HMD sent an unsolicited initial PREPARE on connect while cursor is still
-                            // on the PC desktop; reset HMD back to INACTIVE so the first edge-crossing
-                            // PCHRequestEvent(active=true) is accepted immediately.
+                            // Reset unsolicited or late PREPARE messages so the headset
+                            // can accept the next PCHRequestEvent(active=true).
                             let reset_req = PchRequestEvent {
-                                cursor_screen_object_id: self
-                                    .primary_pch_display()
-                                    .unwrap_or_default(),
+                                cursor_screen_object_id: self.primary_pch_display().unwrap_or(1),
                                 mouse_position_x: 0.5,
                                 mouse_position_y: 0.5,
                                 active: false,
@@ -3647,7 +3657,7 @@ impl PeerSession {
                         // HMD exited reverse control (e.g. cursor moved back onto a PC desktop window!)
                         self.pch_requested_by_pc = false;
                         self.pch_activated_at = None;
-                        self.pch_activation_deadline = None;
+                        self.cancel_pending_pch_activation();
                         self.pch_left_pc_window = false;
                         if let Some(st) = &self.status
                             && let Ok(mut guard) = st.write()
@@ -4958,6 +4968,14 @@ impl PeerSession {
         if self.connect10() {
             return Ok(());
         }
+        if map.delete
+            && self
+                .pending_pch_activation
+                .as_ref()
+                .is_some_and(|pending| map.display_id.parse::<u64>() == Ok(pending.display_id))
+        {
+            self.force_release_pch_to_pc().await;
+        }
         self.send_switch_notify(event_types::PCH_WINDOW_MAP, &map)
             .await?;
         if map.delete {
@@ -5404,7 +5422,7 @@ mod peer_version_tests {
         })
         .await
         .unwrap();
-        assert!(s.pch_activation_deadline.is_some());
+        assert!(s.pending_pch_activation.is_some());
         assert!(s.pch_activated_at.is_none());
         let (_peer, rx) = mpsc::channel(1);
         tokio::select! {
@@ -5515,6 +5533,160 @@ mod peer_version_tests {
     }
 
     #[tokio::test]
+    async fn pch_reset_before_display_detection_uses_the_legacy_display_id() {
+        let mut s = wifi_session("swan", everything_on());
+        s.app_connected = true;
+        s.remote_switch_channel = Some(7);
+        let (ctrl, mut packets) = mpsc::channel(4);
+        let (video, _frames) = mpsc::channel(1);
+        s.sender = PeerSender::new(ctrl, video, "test".into(), false);
+
+        let ack = make_event_message(
+            event_types::PCH_ACTIVE,
+            &PchActiveEvent {
+                active: true,
+                show_cursor: false,
+            },
+        );
+        s.handle_switch_channel(7, Bytes::from(ack.encode_to_vec()))
+            .await
+            .unwrap();
+
+        let packet = packets.try_recv().unwrap();
+        let event = EventMessage::decode(packet.payload.as_ref()).unwrap();
+        assert_eq!(event.event_type, event_types::PCH_REQUEST.as_bytes());
+        let reset = PchRequestEvent::decode(event.contents.as_slice()).unwrap();
+        assert!(!reset.active);
+        assert_eq!(reset.cursor_screen_object_id, 1);
+        assert!(packets.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn pch_rejects_a_late_ack_after_its_target_is_unshared() {
+        use crate::proto::ps_rpc::pico_connect::DisplayType;
+
+        for publish_before_ack in [true, false] {
+            let mut s = wifi_session("swan", everything_on());
+            s.app_connected = true;
+            s.remote_switch_channel = Some(7);
+            s.displays = ["1", "2"]
+                .into_iter()
+                .map(|id| DisplayInfo {
+                    display_id: id.into(),
+                    display_type: DisplayType::KDisplayTypePhysical as i32,
+                    ..Default::default()
+                })
+                .collect();
+            let status = Arc::new(RwLock::new(RuntimeState::default()));
+            s.status = Some(Arc::clone(&status));
+            let (ctrl, mut packets) = mpsc::channel(8);
+            let (video, _frames) = mpsc::channel(1);
+            s.sender = PeerSender::new(ctrl, video, "test".into(), false);
+            let (tx, mut releases) = broadcast::channel(4);
+            s.tracking_cmd_tx = Some(tx);
+
+            s.publish_display_layout().await.unwrap();
+            while packets.try_recv().is_ok() {}
+            let handover = |display_id| TrackingControlCmd::SetPchRequest {
+                active: true,
+                display_id,
+                pos_x: 1.0,
+                pos_y: 0.5,
+            };
+            let check_release = |commands: &mut broadcast::Receiver<TrackingControlCmd>| {
+                assert!(matches!(
+                    commands.try_recv().unwrap(),
+                    TrackingControlCmd::ReleasePchCapture { .. }
+                ));
+            };
+            s.apply_tracking_cmd(handover(2)).await.unwrap();
+            assert_eq!(s.pending_pch_activation.as_ref().unwrap().display_id, 2);
+            assert!(packets.try_recv().is_ok());
+
+            // A second edge cannot replace a request that still awaits confirmation.
+            s.apply_tracking_cmd(handover(1)).await.unwrap();
+            assert_eq!(s.pending_pch_activation.as_ref().unwrap().display_id, 2);
+            assert!(packets.try_recv().is_err());
+
+            s.vdisp_mgr.set_shared_physical_for_test(vec!["1".into()]);
+            if publish_before_ack {
+                s.publish_display_layout().await.unwrap();
+                assert!(s.pending_pch_activation.is_none());
+                check_release(&mut releases);
+
+                // A different edge is hit before the old request's ACK arrives.
+                s.apply_tracking_cmd(handover(1)).await.unwrap();
+                assert!(s.pending_pch_activation.is_none());
+                check_release(&mut releases);
+            }
+
+            let ack = make_event_message(
+                event_types::PCH_ACTIVE,
+                &PchActiveEvent {
+                    active: true,
+                    show_cursor: false,
+                },
+            );
+            let ack = Bytes::from(ack.encode_to_vec());
+            s.handle_switch_channel(7, ack.clone()).await.unwrap();
+
+            if !publish_before_ack {
+                check_release(&mut releases);
+            }
+            assert!(releases.try_recv().is_err());
+            assert!(s.pending_pch_activation.is_none());
+            assert!(s.pch_activated_at.is_none());
+            assert!(!s.pch_requested_by_pc);
+            assert!(!status.read().unwrap().pch_active);
+            let mut reset = false;
+            while let Ok(packet) = packets.try_recv() {
+                let event = EventMessage::decode(packet.payload.as_ref()).unwrap();
+                assert_ne!(event.event_type, event_types::PCH_ACTIVE.as_bytes());
+                if event.event_type == event_types::PCH_REQUEST.as_bytes() {
+                    let request = PchRequestEvent::decode(event.contents.as_slice()).unwrap();
+                    assert!(!request.active);
+                    reset = true;
+                }
+            }
+            assert!(reset);
+
+            // Receiving one late ACK does not let a duplicate confirm the next handover.
+            s.apply_tracking_cmd(handover(1)).await.unwrap();
+            assert!(packets.try_recv().is_err());
+            check_release(&mut releases);
+
+            // Show the handover works again after the retry window.
+            s.pch_retry_after = Some(tokio::time::Instant::now());
+            s.apply_tracking_cmd(handover(1)).await.unwrap();
+            let packet = packets.try_recv().unwrap();
+            let event = EventMessage::decode(packet.payload.as_ref()).unwrap();
+            assert_eq!(event.event_type, event_types::PCH_REQUEST.as_bytes());
+            let request = PchRequestEvent::decode(event.contents.as_slice()).unwrap();
+            assert!(request.active);
+            assert_eq!(request.cursor_screen_object_id, 1);
+
+            s.handle_switch_channel(7, ack.clone()).await.unwrap();
+            let activated_at = s.pch_activated_at.unwrap();
+            assert!(status.read().unwrap().pch_active);
+
+            // An ACK retry gets the same confirmation without restarting the handover.
+            s.handle_switch_channel(7, ack).await.unwrap();
+            assert_eq!(s.pch_activated_at, Some(activated_at));
+            for _ in 0..2 {
+                let packet = packets.try_recv().unwrap();
+                let event = EventMessage::decode(packet.payload.as_ref()).unwrap();
+                assert_eq!(event.event_type, event_types::PCH_ACTIVE.as_bytes());
+                assert!(
+                    PchActiveEvent::decode(event.contents.as_slice())
+                        .unwrap()
+                        .active
+                );
+            }
+            assert!(packets.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn connect10_releases_pch_instead_of_awaiting_confirmation() {
         let mut s = wifi_session("PICO 4", everything_on());
         s.app_connected = true;
@@ -5528,9 +5700,12 @@ mod peer_version_tests {
         })
         .await
         .unwrap();
-        assert!(s.pch_activation_deadline.is_none());
+        assert!(s.pending_pch_activation.is_none());
         assert!(!s.pch_requested_by_pc);
-        assert!(matches!(commands.try_recv().unwrap(), TrackingControlCmd::ReleasePchCapture { .. }));
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            TrackingControlCmd::ReleasePchCapture { .. }
+        ));
     }
 
     #[test]
