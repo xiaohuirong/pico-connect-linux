@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::process::Command;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, DisplayType, Resolution};
 
@@ -275,6 +275,92 @@ impl OutputRegistry {
     }
 }
 
+/// Serialize layout changes while the portal creates or removes an output.
+pub(super) struct PortalLayout<'a> {
+    registry: &'a Arc<OutputRegistry>,
+    _guard: MutexGuard<'a, ()>,
+    outputs: Vec<Output>,
+}
+
+impl<'a> PortalLayout<'a> {
+    pub(super) async fn capture(registry: &'a Arc<OutputRegistry>) -> Result<Self> {
+        let guard = registry.layout.lock().await;
+        let outputs = output_layout(&registry.socket).await?;
+        Ok(Self {
+            registry,
+            _guard: guard,
+            outputs,
+        })
+    }
+
+    pub(super) async fn add_portal_output(
+        &self,
+        display: &mut DisplayInfo,
+    ) -> Result<HeadlessOutput> {
+        let current = output_layout(&self.registry.socket).await?;
+        let output = current
+            .iter()
+            .find(|output| {
+                output.name == display.display_name
+                    && !self.outputs.iter().any(|old| old.id == output.id)
+            })
+            .context("patched Wayfire portal did not identify a new compositor output")?;
+        display.origin_x = output.geometry.x;
+        display.origin_y = output.geometry.y;
+        if let Err(error) = place_output(display, output, &self.outputs, &current).await {
+            tracing::warn!(%error, "could not place the Wayfire portal output");
+        }
+        Ok(HeadlessOutput {
+            registry: self.registry.clone(),
+            id: output.id,
+            name: output.name.clone(),
+        })
+    }
+
+    pub(super) async fn remove_portal_output(
+        &self,
+        output: &HeadlessOutput,
+        wait: bool,
+    ) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(self.registry, &output.registry),
+            "Wayfire output belongs to another compositor"
+        );
+        let socket = &self.registry.socket;
+        let current = if wait {
+            match tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let outputs = output_layout(socket).await?;
+                    if !outputs
+                        .iter()
+                        .any(|o| o.id == output.id && o.name == output.name)
+                    {
+                        return Ok::<_, anyhow::Error>(outputs);
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            {
+                Ok(result) => result?,
+                Err(_) => output_layout(socket).await?,
+            }
+        } else {
+            output_layout(socket).await?
+        };
+        // If the portal left the output behind, destroy it only through its verified record.
+        self.registry
+            .destroy(output.id, &output.name, &current)
+            .await
+    }
+
+    pub(super) async fn restore(&self) -> Result<()> {
+        let outputs = output_layout(&self.registry.socket).await?;
+        apply_layout(&layout_changes(&self.outputs, &outputs)).await?;
+        Ok(())
+    }
+}
+
 impl HeadlessOutput {
     pub(super) async fn create(
         registry: Arc<OutputRegistry>,
@@ -298,12 +384,11 @@ impl HeadlessOutput {
             id: output.id,
             name: output.name.clone(),
         };
-        let marker = handle.registry.marker(handle.id);
-        if let Err(error) = fs::write(&marker, &handle.name) {
+        if let Err(error) = handle.record() {
             if let Err(close_error) = handle.close_locked().await {
                 tracing::warn!(%close_error, "could not undo untracked Wayfire output creation");
             }
-            return Err(error).context("recording Wayfire virtual output");
+            return Err(error);
         }
         let resolution = Resolution {
             width: output.geometry.width,
@@ -343,6 +428,15 @@ impl HeadlessOutput {
         &self.name
     }
 
+    pub(super) fn registry(&self) -> &Arc<OutputRegistry> {
+        &self.registry
+    }
+
+    pub(super) fn record(&self) -> Result<()> {
+        fs::write(self.registry.marker(self.id), &self.name)
+            .context("recording Wayfire virtual output")
+    }
+
     pub(super) async fn matches_selected(&self, position: Option<(i32, i32)>) -> Result<bool> {
         matches_selected_output(&self.registry.socket, &self.name, position).await
     }
@@ -358,26 +452,7 @@ impl HeadlessOutput {
             .find(|output| output.id == self.id)
             .context("new Wayfire virtual output is missing from the layout")?;
 
-        // Creating a headless output can reset existing positions. Restore those positions in
-        // the same transaction that moves the new output into the first free slot.
-        let mut changes = layout_changes(previous, &current);
-        // Preserve a non-overlapping compositor placement. If restoring the old
-        // positions would cover the new output, extend the desktop to the right.
-        let rect = &new_output.geometry;
-        let (x, y) = placement(previous, rect);
-        if (x, y) != (rect.x, rect.y) {
-            changes.push(DisplayInfo {
-                origin_x: x,
-                origin_y: y,
-                ..display.clone()
-            });
-        }
-        if !changes.is_empty() {
-            apply_layout(&changes).await?;
-        }
-        display.origin_x = x;
-        display.origin_y = y;
-        Ok(())
+        place_output(display, new_output, previous, &current).await
     }
 
     pub(super) async fn close(&self) -> Result<()> {
@@ -401,6 +476,34 @@ impl HeadlessOutput {
     }
 }
 
+async fn place_output(
+    display: &mut DisplayInfo,
+    new_output: &Output,
+    previous: &[Output],
+    current: &[Output],
+) -> Result<()> {
+    // Creating a headless output can reset existing positions. Restore those positions in
+    // the same transaction that moves the new output into the first free slot.
+    let mut changes = layout_changes(previous, current);
+    // Preserve a non-overlapping compositor placement. If restoring the old
+    // positions would cover the new output, extend the desktop to the right.
+    let rect = &new_output.geometry;
+    let (x, y) = placement(previous, rect);
+    if (x, y) != (rect.x, rect.y) {
+        changes.push(DisplayInfo {
+            origin_x: x,
+            origin_y: y,
+            ..display.clone()
+        });
+    }
+    if !changes.is_empty() {
+        apply_layout(&changes).await?;
+    }
+    display.origin_x = x;
+    display.origin_y = y;
+    Ok(())
+}
+
 async fn output_layout(socket: &IpcSocket) -> Result<Vec<Output>> {
     serde_json::from_value(call(socket, "window-rules/list-outputs", json!({})).await?)
         .context("invalid Wayfire output layout")
@@ -410,7 +513,9 @@ fn layout_changes(previous: &[Output], current: &[Output]) -> Vec<DisplayInfo> {
     previous
         .iter()
         .filter_map(|old| {
-            let new = current.iter().find(|output| output.id == old.id)?;
+            let new = current
+                .iter()
+                .find(|output| output.id == old.id && output.name == old.name)?;
             let pos = &old.geometry;
             (pos.x != new.geometry.x || pos.y != new.geometry.y).then(|| DisplayInfo {
                 display_name: old.name.clone(),

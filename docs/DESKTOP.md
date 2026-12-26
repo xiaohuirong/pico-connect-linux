@@ -51,6 +51,37 @@ The client removes its output when the virtual display is closed. On the next st
 same Wayfire session, it can also remove outputs it recorded under
 `$XDG_RUNTIME_DIR/pico-connect-linux/` before a crash.
 
+### Experimental Wayfire VIRTUAL source
+
+For this mode, install [`xdg-desktop-portal-wlr-inputcapture`](https://github.com/xiaohuirong/lilac/tree/main/archoream/xdg-desktop-portal-wlr-inputcapture)
+as your `xdg-desktop-portal-wlr` backend. It provides the Wayfire VIRTUAL source
+and reports the output name as the ScreenCast stream ID.
+
+Make sure Wayfire uses the `wlr` backend for ScreenCast. If you need to select
+it explicitly, add this entry to the `[preferred]` section of
+`~/.config/xdg-desktop-portal/wayfire-portals.conf` and log back into Wayfire.
+
+```ini
+[preferred]
+org.freedesktop.impl.portal.ScreenCast=wlr
+```
+
+For the first authorization prompt, install `wofi` or configure a
+dmenu-compatible chooser in `xdg-desktop-portal-wlr`. To enable this mode in the
+PICO Connect GUI, run the following command.
+
+```sh
+PICO_WAYFIRE_EXPERIMENTAL_VIRTUAL=1 pico-connect-gui
+```
+
+Create a virtual display in the headset and approve it when prompted. This mode
+stores its restore token separately.
+
+After a backend restart, close the affected headset window and create a new
+virtual display. The client can clean up outputs it recorded in the same Wayfire
+session. Cleanup after an interruption during authorization requires backend
+recovery support.
+
 ## Keyboard and mouse sharing on Wayfire
 
 Pointer handover into the headset (PCH) needs two matching components:
