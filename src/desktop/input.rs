@@ -1855,58 +1855,22 @@ impl Drop for VirtualInputDevice {
     }
 }
 
-/// Map the headset virtual keyboard's keycodes to Linux evdev keycodes.
+/// Map keyboard events from the headset to Linux evdev keycodes.
 ///
-/// The headset chooses the keyboard flavour from the OS the PC advertised in
-/// `PeerDeviceInfo.device_os_type`: `win32`/`Windows` makes the system IME (`PicoIME`,
-/// `m7/m.java` map `a`) send Windows virtual-key codes with
+/// Physical keyboards connected to the headset forward Android `KeyEvent` keycodes with
+/// `kInputDeviceKeyboardAndroid`.
+///
+/// For the on-screen keyboard, the headset chooses the flavour from the OS the PC
+/// advertised in `PeerDeviceInfo.device_os_type`: `win32`/`Windows` makes the system IME
+/// (`PicoIME`, `m7/m.java` map `a`) send Windows virtual-key codes with
 /// `kInputDeviceKeyboardWindows`; any other OS makes it send macOS Carbon virtual
 /// keycodes (`PicoIME` map `b`) with `kInputDeviceKeyboardApple`
 /// (`DesktopActivity.isConnectedDeviceWindows()`). Only `kInputDeviceKeyboardUInput`
 /// carries raw Linux evdev codes and is used for the reverse (PC -> headset)
-/// direction. The two tables are the complete key sets of both IME maps, so every
-/// key the on-screen keyboard can send is translated.
+/// direction.
 fn map_basic_keycode(dev_type: InputDeviceType, kc: i32) -> Option<u16> {
     match dev_type {
-        InputDeviceType::KInputDeviceKeyboardAndroid => match kc {
-            // AKEYCODE_0..9 (7..16) -> KEY_0..9
-            7 => Some(11),
-            8..=16 => Some((kc - 6) as u16),
-            // AKEYCODE_ENTER=66, DEL=67, SPACE=62, ESC=111, TAB=61
-            66 => Some(28),
-            67 => Some(14),
-            62 => Some(57),
-            111 => Some(1),
-            61 => Some(15),
-            // AKEYCODE_A..Z (29..54)
-            29 => Some(30),
-            30 => Some(48),
-            31 => Some(46),
-            32 => Some(32),
-            33 => Some(18),
-            34 => Some(33),
-            35 => Some(34),
-            36 => Some(35),
-            37 => Some(23),
-            38 => Some(36),
-            39 => Some(37),
-            40 => Some(38),
-            41 => Some(50),
-            42 => Some(49),
-            43 => Some(24),
-            44 => Some(25),
-            45 => Some(16),
-            46 => Some(19),
-            47 => Some(31),
-            48 => Some(20),
-            49 => Some(22),
-            50 => Some(47),
-            51 => Some(17),
-            52 => Some(45),
-            53 => Some(21),
-            54 => Some(44),
-            _ => None,
-        },
+        InputDeviceType::KInputDeviceKeyboardAndroid => map_android_keycode(kc),
         InputDeviceType::KInputDeviceKeyboardWindows => match kc {
             0x08 => Some(14),  // VK_BACK -> KEY_BACKSPACE
             0x09 => Some(15),  // VK_TAB -> KEY_TAB
@@ -2076,6 +2040,135 @@ fn map_basic_keycode(dev_type: InputDeviceType, kc: i32) -> Option<u16> {
             // kVK_Function (0x3F): KEY_FN (464) exceeds this uinput device's keybits.
             _ => None,
         },
+        _ => None,
+    }
+}
+
+/// Map Android `KeyEvent` keycodes (`AKEYCODE_*`) to Linux evdev keycodes (`KEY_*`).
+///
+/// Every returned code lies within `1..=MAX_REGISTERED_KEY` (248). Shifted symbols are
+/// left to the host keyboard layout via the modifier keys.
+fn map_android_keycode(kc: i32) -> Option<u16> {
+    match kc {
+        // Digits: KEYCODE_0..9 (7..16) -> KEY_0..9.
+        7 => Some(11),
+        8..=16 => Some((kc - 6) as u16),
+        // Arrows (DPAD).
+        19 => Some(103), // DPAD_UP -> KEY_UP
+        20 => Some(108), // DPAD_DOWN -> KEY_DOWN
+        21 => Some(105), // DPAD_LEFT -> KEY_LEFT
+        22 => Some(106), // DPAD_RIGHT -> KEY_RIGHT
+        // Letters: KEYCODE_A..Z (29..54).
+        29 => Some(30),
+        30 => Some(48),
+        31 => Some(46),
+        32 => Some(32),
+        33 => Some(18),
+        34 => Some(33),
+        35 => Some(34),
+        36 => Some(35),
+        37 => Some(23),
+        38 => Some(36),
+        39 => Some(37),
+        40 => Some(38),
+        41 => Some(50),
+        42 => Some(49),
+        43 => Some(24),
+        44 => Some(25),
+        45 => Some(16),
+        46 => Some(19),
+        47 => Some(31),
+        48 => Some(20),
+        49 => Some(22),
+        50 => Some(47),
+        51 => Some(17),
+        52 => Some(45),
+        53 => Some(21),
+        54 => Some(44),
+        // Whitespace, core editing, and navigation.
+        61 => Some(15),   // TAB -> KEY_TAB
+        62 => Some(57),   // SPACE -> KEY_SPACE
+        66 => Some(28),   // ENTER -> KEY_ENTER
+        67 => Some(14),   // DEL -> KEY_BACKSPACE
+        92 => Some(104),  // PAGE_UP -> KEY_PAGEUP
+        93 => Some(109),  // PAGE_DOWN -> KEY_PAGEDOWN
+        111 => Some(1),   // ESCAPE -> KEY_ESC
+        112 => Some(111), // FORWARD_DEL -> KEY_DELETE
+        122 => Some(102), // MOVE_HOME -> KEY_HOME
+        123 => Some(107), // MOVE_END -> KEY_END
+        124 => Some(110), // INSERT -> KEY_INSERT
+        // Modifiers, lock keys, and system keys.
+        57 => Some(56),   // ALT_LEFT -> KEY_LEFTALT
+        58 => Some(100),  // ALT_RIGHT -> KEY_RIGHTALT
+        59 => Some(42),   // SHIFT_LEFT -> KEY_LEFTSHIFT
+        60 => Some(54),   // SHIFT_RIGHT -> KEY_RIGHTSHIFT
+        82 => Some(127),  // MENU -> KEY_COMPOSE
+        113 => Some(29),  // CTRL_LEFT -> KEY_LEFTCTRL
+        114 => Some(97),  // CTRL_RIGHT -> KEY_RIGHTCTRL
+        115 => Some(58),  // CAPS_LOCK -> KEY_CAPSLOCK
+        116 => Some(70),  // SCROLL_LOCK -> KEY_SCROLLLOCK
+        117 => Some(125), // META_LEFT -> KEY_LEFTMETA
+        118 => Some(126), // META_RIGHT -> KEY_RIGHTMETA
+        120 => Some(99),  // SYSRQ -> KEY_SYSRQ
+        121 => Some(119), // BREAK -> KEY_PAUSE
+        143 => Some(69),  // NUM_LOCK -> KEY_NUMLOCK
+        // Punctuation.
+        55 => Some(51), // COMMA -> KEY_COMMA
+        56 => Some(52), // PERIOD -> KEY_DOT
+        68 => Some(41), // GRAVE -> KEY_GRAVE
+        69 => Some(12), // MINUS -> KEY_MINUS
+        70 => Some(13), // EQUALS -> KEY_EQUAL
+        71 => Some(26), // LEFT_BRACKET -> KEY_LEFTBRACE
+        72 => Some(27), // RIGHT_BRACKET -> KEY_RIGHTBRACE
+        73 => Some(43), // BACKSLASH -> KEY_BACKSLASH
+        74 => Some(39), // SEMICOLON -> KEY_SEMICOLON
+        75 => Some(40), // APOSTROPHE -> KEY_APOSTROPHE
+        76 => Some(53), // SLASH -> KEY_SLASH
+        // Function keys F1..F12.
+        131 => Some(59), // F1 -> KEY_F1
+        132 => Some(60), // F2 -> KEY_F2
+        133 => Some(61), // F3 -> KEY_F3
+        134 => Some(62), // F4 -> KEY_F4
+        135 => Some(63), // F5 -> KEY_F5
+        136 => Some(64), // F6 -> KEY_F6
+        137 => Some(65), // F7 -> KEY_F7
+        138 => Some(66), // F8 -> KEY_F8
+        139 => Some(67), // F9 -> KEY_F9
+        140 => Some(68), // F10 -> KEY_F10
+        141 => Some(87), // F11 -> KEY_F11
+        142 => Some(88), // F12 -> KEY_F12
+        // Numpad.
+        144 => Some(82),  // NUMPAD_0 -> KEY_KP0
+        145 => Some(79),  // NUMPAD_1 -> KEY_KP1
+        146 => Some(80),  // NUMPAD_2 -> KEY_KP2
+        147 => Some(81),  // NUMPAD_3 -> KEY_KP3
+        148 => Some(75),  // NUMPAD_4 -> KEY_KP4
+        149 => Some(76),  // NUMPAD_5 -> KEY_KP5
+        150 => Some(77),  // NUMPAD_6 -> KEY_KP6
+        151 => Some(71),  // NUMPAD_7 -> KEY_KP7
+        152 => Some(72),  // NUMPAD_8 -> KEY_KP8
+        153 => Some(73),  // NUMPAD_9 -> KEY_KP9
+        154 => Some(98),  // NUMPAD_DIVIDE -> KEY_KPSLASH
+        155 => Some(55),  // NUMPAD_MULTIPLY -> KEY_KPASTERISK
+        156 => Some(74),  // NUMPAD_SUBTRACT -> KEY_KPMINUS
+        157 => Some(78),  // NUMPAD_ADD -> KEY_KPPLUS
+        158 => Some(83),  // NUMPAD_DOT -> KEY_KPDOT
+        159 => Some(121), // NUMPAD_COMMA -> KEY_KPCOMMA
+        160 => Some(96),  // NUMPAD_ENTER -> KEY_KPENTER
+        161 => Some(117), // NUMPAD_EQUALS -> KEY_KPEQUAL
+        162 => Some(179), // NUMPAD_LEFT_PAREN -> KEY_KPLEFTPAREN
+        163 => Some(180), // NUMPAD_RIGHT_PAREN -> KEY_KPRIGHTPAREN
+        // Volume and media keys.
+        24 => Some(115),  // VOLUME_UP -> KEY_VOLUMEUP
+        25 => Some(114),  // VOLUME_DOWN -> KEY_VOLUMEDOWN
+        85 => Some(164),  // MEDIA_PLAY_PAUSE -> KEY_PLAYPAUSE
+        86 => Some(166),  // MEDIA_STOP -> KEY_STOPCD
+        87 => Some(163),  // MEDIA_NEXT -> KEY_NEXTSONG
+        88 => Some(165),  // MEDIA_PREVIOUS -> KEY_PREVIOUSSONG
+        89 => Some(168),  // MEDIA_REWIND -> KEY_REWIND
+        90 => Some(208),  // MEDIA_FAST_FORWARD -> KEY_FASTFORWARD
+        91 => Some(248),  // MUTE -> KEY_MICMUTE
+        164 => Some(113), // VOLUME_MUTE -> KEY_MUTE
         _ => None,
     }
 }
@@ -2402,11 +2495,15 @@ fn headset_apple_keyboard_keys_are_fully_translated() {
 fn every_key_the_headset_ime_can_send_maps_to_a_registered_uinput_key() {
     use crate::proto::ps_rpc::pico_connect::InputDeviceType as T;
     // The uinput device registers EV_KEY bits 1..=248 only (see `create_uinput`).
-    for kind in [T::KInputDeviceKeyboardWindows, T::KInputDeviceKeyboardApple] {
-        for kc in 0..256 {
+    for kind in [
+        T::KInputDeviceKeyboardAndroid,
+        T::KInputDeviceKeyboardWindows,
+        T::KInputDeviceKeyboardApple,
+    ] {
+        for kc in 0..512 {
             if let Some(key) = map_basic_keycode(kind, kc) {
                 assert!(
-                    (1..=248).contains(&key),
+                    (1..=MAX_REGISTERED_KEY as u16).contains(&key),
                     "{kind:?} keycode {kc:#x} -> {key} is outside the uinput keybit range"
                 );
             }
@@ -2938,6 +3035,87 @@ mod desktop_usage {
                 ((EV_KEY, code, 1), (EV_KEY, code, 0))
             );
         }
+    }
+
+    #[test]
+    fn android_modifiers_and_punctuation_keep_key_order() {
+        let seq = [
+            (69, true, 12), // Minus
+            (69, false, 12),
+            (59, true, 42), // Left Shift + 1
+            (8, true, 2),
+            (8, false, 2),
+            (59, false, 42),
+            (113, true, 29), // Left Ctrl + C
+            (31, true, 46),
+            (31, false, 46),
+            (113, false, 29),
+            (60, true, 54), // Right Shift + slash
+            (76, true, 53),
+            (76, false, 53),
+            (60, false, 54),
+        ];
+        let events = seq.map(|(key, down, _)| key_event(KInputDeviceKeyboardAndroid, key, down));
+        let expected =
+            seq.map(|(_, down, key)| [(EV_KEY, key, i32::from(down)), (EV_SYN, SYN_REPORT, 0)]);
+        assert_eq!(emulate_events(&events), expected);
+    }
+
+    #[test]
+    fn android_arrows_navigation_function_and_numpad_keys() {
+        let cases = [
+            (19, 103, "DPAD_UP -> KEY_UP"),
+            (20, 108, "DPAD_DOWN -> KEY_DOWN"),
+            (21, 105, "DPAD_LEFT -> KEY_LEFT"),
+            (22, 106, "DPAD_RIGHT -> KEY_RIGHT"),
+            (92, 104, "PAGE_UP -> KEY_PAGEUP"),
+            (93, 109, "PAGE_DOWN -> KEY_PAGEDOWN"),
+            (112, 111, "FORWARD_DEL -> KEY_DELETE"),
+            (122, 102, "MOVE_HOME -> KEY_HOME"),
+            (123, 107, "MOVE_END -> KEY_END"),
+            (124, 110, "INSERT -> KEY_INSERT"),
+            (82, 127, "MENU -> KEY_COMPOSE"),
+            (116, 70, "SCROLL_LOCK -> KEY_SCROLLLOCK"),
+            (120, 99, "SYSRQ -> KEY_SYSRQ"),
+            (121, 119, "BREAK -> KEY_PAUSE"),
+            (131, 59, "F1 -> KEY_F1"),
+            (142, 88, "F12 -> KEY_F12"),
+            (143, 69, "NUM_LOCK -> KEY_NUMLOCK"),
+            (144, 82, "NUMPAD_0 -> KEY_KP0"),
+            (153, 73, "NUMPAD_9 -> KEY_KP9"),
+            (154, 98, "NUMPAD_DIVIDE -> KEY_KPSLASH"),
+            (160, 96, "NUMPAD_ENTER -> KEY_KPENTER"),
+            (24, 115, "VOLUME_UP -> KEY_VOLUMEUP"),
+            (25, 114, "VOLUME_DOWN -> KEY_VOLUMEDOWN"),
+            (85, 164, "MEDIA_PLAY_PAUSE -> KEY_PLAYPAUSE"),
+            (164, 113, "VOLUME_MUTE -> KEY_MUTE"),
+        ];
+        for (kc, expected, label) in cases {
+            let events = [true, false].map(|down| key_event(KInputDeviceKeyboardAndroid, kc, down));
+            let reports = emulate_events(&events);
+            assert_eq!(
+                reports,
+                vec![
+                    vec![(EV_KEY, expected, 1), (EV_SYN, SYN_REPORT, 0)],
+                    vec![(EV_KEY, expected, 0), (EV_SYN, SYN_REPORT, 0)],
+                ],
+                "{label}"
+            );
+        }
+
+        // Shift + Left/Right selection keeps modifier order.
+        let seq = [
+            (59, true, 42),   // Left Shift down
+            (21, true, 105),  // DPAD_LEFT down
+            (21, false, 105), // DPAD_LEFT up
+            (22, true, 106),  // DPAD_RIGHT down
+            (22, false, 106), // DPAD_RIGHT up
+            (59, false, 42),  // Left Shift up
+        ];
+        let events = seq.map(|(key, down, _)| key_event(KInputDeviceKeyboardAndroid, key, down));
+        let expected =
+            seq.map(|(_, down, key)| [(EV_KEY, key, i32::from(down)), (EV_SYN, SYN_REPORT, 0)]);
+        assert_eq!(emulate_events(&events), expected);
     }
 
     #[test]
