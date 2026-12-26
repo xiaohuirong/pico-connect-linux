@@ -4,6 +4,13 @@ package ps_rpc.pico_connect;
 
 import public "ps_rpc/common.proto";
 
+enum DpPcvrStartupGateState {
+  kDpPcvrGateChecking = 0;
+  kDpPcvrGateAllowed = 1;
+  kDpPcvrGateDenied = 2;
+  kDpPcvrGateNotRequired = 3;
+}
+
 enum SteamVRState {
   kSteamVRStateUndef = 0;
   kSteamVRStateInstalled = 1;
@@ -34,6 +41,12 @@ message InitializeSteamVRDriverResponse {
   int32 height = 202;
   int32 frame_rate = 204;
   bool half_frame_rate_flag = 205;
+}
+
+message DpPcvrStartupGateEvent {
+  string request_id = 101;
+  ps_rpc.pico_connect.DpPcvrStartupGateState state = 102;
+  ps_rpc.Result result = 103;
 }
 
 message ChangeDriverFrameRateEvent {

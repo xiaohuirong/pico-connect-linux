@@ -1,4 +1,4 @@
-//! Generated protobuf definitions extracted from PICO Connect v20.6.7.8.
+//! Generated protobuf definitions extracted from PICO Connect v20.7.5.
 
 pub mod ps_service {
     include!(concat!(env!("OUT_DIR"), "/ps_service.rs"));
@@ -104,6 +104,7 @@ pub mod event_types {
     pub const LAUNCH_STEAMVR_RESP: &str = "LaunchSteamVRResponse";
     pub const INITIALIZE_STEAMVR_DRIVER_REQ: &str = "InitializeSteamVRDriverRequest";
     pub const INITIALIZE_STEAMVR_DRIVER_RESP: &str = "InitializeSteamVRDriverResponse";
+    pub const DP_PCVR_STARTUP_GATE: &str = "DpPcvrStartupGateEvent";
     pub const START_STEAMVR_DRIVER_REQ: &str = "StartSteamVRDriverRequest";
     pub const START_STEAMVR_DRIVER_RESP: &str = "StartSteamVRDriverResponse";
     pub const STOP_STEAMVR_DRIVER_REQ: &str = "StopSteamVRDriverRequest";

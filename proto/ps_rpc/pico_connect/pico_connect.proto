@@ -281,6 +281,8 @@ message PerformancePanelItem {
 message UpdatePerformancePanelDataEvent {
   int64 timestamp_ms = 1;
   repeated ps_rpc.pico_connect.PerformancePanelItem items = 2;
+  int32 connection_type = 3;
+  string runtime = 4;
 }
 
 message ExternalDeviceInfo {
