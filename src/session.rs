@@ -500,12 +500,12 @@ impl ServerConfig {
         ServiceInfo {
             service_id: self.service_id.clone(),
             service_name: "StreamingServiceExternal".to_string(),
-            service_version: "2.5.6.7".to_string(),
+            service_version: "2.5.7.5".to_string(),
             service_type: StreamingServiceType::KStreamingServiceMrExternal as i32,
         }
     }
 
-    /// Official PICO Connect v20.6.7 `PICOConnectAppInfo` schema (verified from Electron `app.asar`):
+    /// Official PICO Connect v20.7.5 `PICOConnectAppInfo` schema:
     /// `app_version_code: 10`, `platform_type: "win32" | "darwin"`, `memory_size: "<N> GB"`.
     pub fn app_info(&self) -> PicoConnectAppInfo {
         let platform_type = if self.device_os_type.eq_ignore_ascii_case("Windows") {
@@ -519,7 +519,7 @@ impl ServerConfig {
         };
         PicoConnectAppInfo {
             app_version_code: 10,
-            app_version_name: "20.6.7.8".to_string(),
+            app_version_name: PeerProtocol::Modern.app_version_name().to_string(),
             platform_type,
             platform_version_name: "10.0.22631".to_string(),
             cpu_model: "Linux x86_64".to_string(),
@@ -537,11 +537,15 @@ impl ServerConfig {
         }
     }
 
-    fn peer_app_info(&self, protocol: PeerProtocol) -> PicoConnectAppInfo {
+    fn peer_app_info(
+        &self,
+        protocol: PeerProtocol,
+        hmd_service_version: Option<&str>,
+    ) -> PicoConnectAppInfo {
         PicoConnectAppInfo {
-            // 10.6.x compares the first two version parts before it sends
-            // ConnectToExternalDeviceRequest.
-            app_version_name: protocol.app_version_name().to_string(),
+            // Both 10.6.x and 20.x compare the first two version parts before connecting
+            // (20.x shows a version-mismatch dialog if major.minor differs).
+            app_version_name: protocol.app_version_name_for_service(hmd_service_version),
             ..self.app_info()
         }
     }
@@ -784,6 +788,9 @@ pub struct PeerSession {
     vr_event_channel: Option<u8>,
     connection_id: String,
     hmd_device_info: Option<DeviceInfo>,
+    /// Channel 0 `ServiceInfo.service_version` reported by the headset (e.g. `"2.5.7.5"` for 20.7.5,
+    /// `"2.5.6.7"` for 20.6.7), used to match the advertised `PICOConnectAppInfo.app_version_name`.
+    hmd_service_version: Option<String>,
     /// This outbound Wi-Fi connection skipped the `PRC1` hello because the headset dropped
     /// an earlier one (or the protocol was forced to 10.6).
     rpc_first_dial: bool,
@@ -907,6 +914,7 @@ impl PeerSession {
             vr_event_channel: None,
             connection_id: Uuid::new_v4().to_string(),
             hmd_device_info: None,
+            hmd_service_version: None,
             rpc_first_dial: false,
             channel_roles: HashMap::new(),
             displays: initial_displays,
@@ -964,6 +972,19 @@ impl PeerSession {
             .map(|d| HeadsetModel::from_device_name(&d.device_name))
             .unwrap_or_default();
         self.cfg.protocol.resolve(model, self.rpc_first_dial)
+    }
+
+    fn local_service_version(&self) -> String {
+        self.hmd_service_version
+            .clone()
+            .unwrap_or_else(|| self.cfg.local_service_info().service_version)
+    }
+
+    fn local_service_info(&self) -> ServiceInfo {
+        ServiceInfo {
+            service_version: self.local_service_version(),
+            ..self.cfg.local_service_info()
+        }
     }
 
     pub(crate) fn with_clipboard(mut self, mut rx: watch::Receiver<bool>) -> Self {
@@ -1427,7 +1448,7 @@ impl PeerSession {
                             timestamp: now_ms(),
                             service_id: self.cfg.service_id.clone(),
                             connection_id: self.connection_id.clone(),
-                            service_version: "2.5.6.7".to_string(),
+                            service_version: self.local_service_version(),
                         };
                         let wire = encode_request_proto(
                             streaming_cmd::KEEP_ALIVE,
@@ -2394,6 +2415,14 @@ impl PeerSession {
                             return Ok(());
                         }
                         self.hmd_device_info = c.device_info;
+                        if let Some(sv) = c
+                            .service_info
+                            .as_ref()
+                            .map(|s| s.service_version.trim())
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.hmd_service_version = Some(sv.to_string());
+                        }
                         self.sync_controller_model();
                         if !c.connection_id.is_empty() {
                             self.connection_id = c.connection_id.clone();
@@ -2413,7 +2442,7 @@ impl PeerSession {
                         let resp = ConnectPeerServiceResp {
                             result: ok_result(),
                             device_info: Some(self.cfg.local_device_info()),
-                            service_info: Some(self.cfg.local_service_info()),
+                            service_info: Some(self.local_service_info()),
                             connection_id: self.connection_id.clone(),
                             telemetry_trace_id: c.telemetry_trace_id,
                         };
@@ -2424,6 +2453,9 @@ impl PeerSession {
                     streaming_cmd::COMPATIBLE_CONNECT_PEER_SERVICE => {
                         let c = CompatibleConnectPeerServiceReq::decode(req.body.as_slice())?;
                         info!(device_name = %c.device_name, "HMD CompatibleConnectPeerServiceReq");
+                        if !c.service_version.trim().is_empty() {
+                            self.hmd_service_version = Some(c.service_version.trim().to_string());
+                        }
                         self.hmd_device_info = Some(DeviceInfo {
                             device_id: c.device_id,
                             device_name: c.device_name,
@@ -2436,7 +2468,7 @@ impl PeerSession {
                             result: ok_result(),
                             service_id: self.cfg.service_id.clone(),
                             service_name: "StreamingServiceExternal".to_string(),
-                            service_version: "2.5.6.7".to_string(),
+                            service_version: self.local_service_version(),
                             device_id: self.cfg.device_id.clone(),
                             device_name: self.cfg.device_name.clone(),
                             device_os_type: self.cfg.device_os_type.clone(),
@@ -2484,11 +2516,16 @@ impl PeerSession {
                         } else {
                             trace!(ts = ka.timestamp, "KeepAliveReq");
                         }
+                        if !ka.service_version.trim().is_empty()
+                            && self.hmd_service_version.is_none()
+                        {
+                            self.hmd_service_version = Some(ka.service_version.trim().to_string());
+                        }
                         let resp = KeepAliveResp {
                             timestamp: ka.timestamp,
                             service_id: self.cfg.service_id.clone(),
                             connection_id: self.connection_id.clone(),
-                            service_version: "2.5.6.7".to_string(),
+                            service_version: self.local_service_version(),
                         };
                         let wire = encode_response_proto(req.request_id, 0, &resp);
                         self.sender.try_send_ctrl(CHANNEL_RPC_MAIN, wire)?;
@@ -2582,6 +2619,14 @@ impl PeerSession {
                         "ConnectPeerServiceResp accepted (standby discovery link ready)"
                     );
                     self.hmd_device_info = c.device_info;
+                    if let Some(sv) = c
+                        .service_info
+                        .as_ref()
+                        .map(|s| s.service_version.trim())
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.hmd_service_version = Some(sv.to_string());
+                    }
                     self.sync_controller_model();
                     info!(protocol = ?self.protocol(), rpc_first = self.rpc_first_dial, "PICO Connect protocol for this headset");
                     self.peer_connected = true;
@@ -2744,7 +2789,10 @@ impl PeerSession {
                     device_info: Some(self.cfg.local_device_info()),
                     connection_type: self.connection_type() as i32,
                     state_type: PicoConnectStateType::KPicoConnectStateIdle as i32,
-                    app_info: Some(self.cfg.peer_app_info(self.protocol())),
+                    app_info: Some(
+                        self.cfg
+                            .peer_app_info(self.protocol(), self.hmd_service_version.as_deref()),
+                    ),
                     config_json_string: self.cfg.connection_config_json(self.dp_announced),
                 };
                 self.reply_event(
@@ -5464,15 +5512,28 @@ mod peer_version_tests {
     fn advertised_version_follows_the_protocol() {
         let cfg = ServerConfig::default();
         assert_eq!(
-            cfg.peer_app_info(PeerProtocol::Modern).app_version_name,
+            cfg.peer_app_info(PeerProtocol::Modern, None)
+                .app_version_name,
+            "20.7.5.1"
+        );
+        assert_eq!(
+            cfg.peer_app_info(PeerProtocol::Modern, Some("2.5.7.5"))
+                .app_version_name,
+            "20.7.5.1"
+        );
+        assert_eq!(
+            cfg.peer_app_info(PeerProtocol::Modern, Some("2.5.6.7"))
+                .app_version_name,
             "20.6.7.8"
         );
         assert_eq!(
-            cfg.peer_app_info(PeerProtocol::Connect10).app_version_name,
+            cfg.peer_app_info(PeerProtocol::Connect10, None)
+                .app_version_name,
             "10.6.7"
         );
         assert_eq!(
-            cfg.peer_app_info(PeerProtocol::Connect10).platform_type,
+            cfg.peer_app_info(PeerProtocol::Connect10, Some("2.5.7.5"))
+                .platform_type,
             cfg.app_info().platform_type
         );
     }
