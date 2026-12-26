@@ -975,4 +975,6 @@ async fn connect_20_7_5_handshake_matches_service_version() {
     );
     let pr = ApplyConnectPermissionResponse::decode(em.contents.as_slice()).unwrap();
     assert_eq!(pr.app_info.as_ref().unwrap().app_version_name, "20.7.5.1");
+    let cfg_json: serde_json::Value = serde_json::from_str(&pr.config_json_string).unwrap();
+    assert_eq!(cfg_json["game"]["runtime"], "steamxr");
 }

@@ -652,6 +652,7 @@ impl ServerConfig {
             "controllerSensitivity": 25,
             "hmdSensitivity": 33,
             "performancePanel": self.performance_panel,
+            "runtime": "steamxr",
             "handTracking": self.enable_hand_tracking,
             "alpha_extension": false,
             "depth_extension": false,
@@ -3910,7 +3911,38 @@ impl PeerSession {
             }
             event_types::DYNAMIC_COMMAND => {
                 if let Ok(ev) = DynamicCommandEvent::decode(em.contents.as_slice()) {
-                    debug!(cmd = %ev.command, "HMD DynamicCommandEvent");
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.command)
+                        && let Some(cmd) = v.get("command").and_then(|c| c.as_str())
+                    {
+                        match cmd {
+                            "dp_status_changed" | "dp_status_result" => {
+                                info!(
+                                    cmd,
+                                    cable_state = ?v.get("cable_state").and_then(|s| s.as_str()),
+                                    result = ?v.get("result").and_then(|s| s.as_str()),
+                                    "HMD DP cable status event"
+                                );
+                            }
+                            "hmd_screen_state" => {
+                                debug!(
+                                    screen_on = ?v.get("screen_on").and_then(|b| b.as_bool()),
+                                    "HMD screen state changed"
+                                );
+                            }
+                            "pico_code_bridge" => {
+                                debug!(
+                                    action = ?v.get("action").and_then(|s| s.as_str()),
+                                    channel_id = ?v.get("channelId").and_then(|s| s.as_str()),
+                                    "HMD pico_code_bridge event (not enabled)"
+                                );
+                            }
+                            _ => {
+                                debug!(cmd = %ev.command, "HMD DynamicCommandEvent");
+                            }
+                        }
+                    } else {
+                        debug!(cmd = %ev.command, "HMD DynamicCommandEvent");
+                    }
                 }
             }
             event_types::DESKTOP_STREAMING_HMD => {
