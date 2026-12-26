@@ -89,7 +89,7 @@ struct UinputAbsSetup {
 }
 
 #[repr(C)]
-pub(super) struct InputEvent {
+struct InputEvent {
     tv_sec: libc::time_t,
     tv_usec: libc::suseconds_t,
     type_: u16,
@@ -109,12 +109,177 @@ impl InputEvent {
     }
 }
 
-/// uinput absolute pointer (KDE Plasma / X11): events go into the shared virtual
-/// keyboard+mouse device's report, with hi-res wheel events plus whole notches.
+/// One `/dev/uinput` device with a coalesced per-report event buffer.
+///
+/// Keeping keyboard and pointer on separate devices matches standard HID/libinput
+/// conventions (and the Wayland/X11 backends) and prevents `EVIOCGRAB` keyboard
+/// remappers from either rejecting a composite device or breaking pointer input.
+struct UinputDevice {
+    file: File,
+    pending: Vec<InputEvent>,
+    destroy_on_drop: bool,
+}
+
+impl UinputDevice {
+    fn open_with(
+        label: &[u8],
+        product: u16,
+        configure: impl FnOnce(libc::c_int) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Self> {
+        let file = OpenOptions::new().write(true).open("/dev/uinput")?;
+        let fd = file.as_raw_fd();
+        configure(fd)?;
+        let mut name = [0u8; 80];
+        let len = label.len().min(name.len() - 1);
+        name[..len].copy_from_slice(&label[..len]);
+        let setup = UinputSetup {
+            id: InputId {
+                bustype: 0x06, // BUS_VIRTUAL
+                vendor: 0x2D40,
+                product,
+                version: 1,
+            },
+            name,
+            ff_effects_max: 0,
+        };
+        unsafe {
+            if libc::ioctl(fd, UI_DEV_SETUP, &setup as *const UinputSetup) < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            if libc::ioctl(fd, UI_DEV_CREATE) < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        Ok(Self {
+            file,
+            pending: Vec::with_capacity(8),
+            destroy_on_drop: true,
+        })
+    }
+
+    fn open_keyboard() -> anyhow::Result<Self> {
+        Self::open_with(b"PICO Connect Virtual Keyboard", 0x0001, |fd| {
+            uinput_ioctl(fd, UI_SET_EVBIT, EV_KEY as i32)?;
+            uinput_ioctl(fd, UI_SET_EVBIT, EV_SYN as i32)?;
+            for key in 1..=MAX_REGISTERED_KEY {
+                let _ = uinput_ioctl(fd, UI_SET_KEYBIT, key);
+            }
+            Ok(())
+        })
+    }
+
+    fn open_pointer() -> anyhow::Result<Self> {
+        Self::open_with(b"PICO Connect Virtual Pointer", 0x0003, |fd| {
+            for kind in [EV_KEY, EV_SYN, EV_REL, EV_ABS] {
+                uinput_ioctl(fd, UI_SET_EVBIT, i32::from(kind))?;
+            }
+            for code in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
+                uinput_ioctl(fd, UI_SET_KEYBIT, i32::from(code))?;
+            }
+            for rel in [
+                REL_X,
+                REL_Y,
+                REL_WHEEL,
+                REL_HWHEEL,
+                REL_WHEEL_HI_RES,
+                REL_HWHEEL_HI_RES,
+            ] {
+                uinput_ioctl(fd, UI_SET_RELBIT, i32::from(rel))?;
+            }
+            for code in [ABS_X, ABS_Y] {
+                uinput_ioctl(fd, UI_SET_ABSBIT, i32::from(code))?;
+                let abs = UinputAbsSetup {
+                    code,
+                    absinfo: InputAbsinfo {
+                        value: 0,
+                        minimum: 0,
+                        maximum: ABS_MAX,
+                        fuzz: 0,
+                        flat: 0,
+                        resolution: 0,
+                    },
+                };
+                if unsafe { libc::ioctl(fd, UI_ABS_SETUP, &abs as *const UinputAbsSetup) } < 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(test)]
+    fn from_file(file: File) -> Self {
+        Self {
+            file,
+            pending: Vec::with_capacity(8),
+            destroy_on_drop: false,
+        }
+    }
+
+    fn push(&mut self, type_: u16, code: u16, value: i32) {
+        self.pending.push(InputEvent::new(type_, code, value));
+    }
+
+    fn flush(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        self.pending.push(InputEvent::new(EV_SYN, SYN_REPORT, 0));
+        let _ = self.file.write_all(encode_report(&self.pending));
+        self.pending.clear();
+    }
+}
+
+impl Drop for UinputDevice {
+    fn drop(&mut self) {
+        if self.destroy_on_drop {
+            unsafe {
+                let _ = libc::ioctl(self.file.as_raw_fd(), UI_DEV_DESTROY);
+            }
+        }
+    }
+}
+
+fn uinput_ioctl(fd: libc::c_int, req: libc::c_ulong, val: libc::c_int) -> anyhow::Result<()> {
+    if unsafe { libc::ioctl(fd, req, val) } < 0 {
+        Err(std::io::Error::last_os_error().into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Dedicated uinput absolute+relative pointer (KDE Plasma / fallback), with hi-res
+/// wheel events plus whole notches.
 #[derive(Default)]
 struct UinputPointer {
+    device: Option<UinputDevice>,
     scroll_rem_x: f64,
     scroll_rem_y: f64,
+}
+
+impl UinputPointer {
+    fn open() -> anyhow::Result<Self> {
+        Ok(Self {
+            device: Some(UinputDevice::open_pointer()?),
+            scroll_rem_x: 0.0,
+            scroll_rem_y: 0.0,
+        })
+    }
+
+    #[cfg(test)]
+    fn from_file(file: File) -> Self {
+        Self {
+            device: Some(UinputDevice::from_file(file)),
+            scroll_rem_x: 0.0,
+            scroll_rem_y: 0.0,
+        }
+    }
+
+    fn push(&mut self, type_: u16, code: u16, value: i32) {
+        if let Some(dev) = &mut self.device {
+            dev.push(type_, code, value);
+        }
+    }
 }
 
 impl PointerBackend for UinputPointer {
@@ -125,42 +290,28 @@ impl PointerBackend for UinputPointer {
         self.scroll_rem_x = 0.0;
         self.scroll_rem_y = 0.0;
     }
-    fn absolute_norm(&mut self, batch: &mut Vec<InputEvent>, x: f32, y: f32) {
+    fn absolute_norm(&mut self, x: f32, y: f32) {
         if !x.is_finite() || !y.is_finite() {
             return;
         }
-        batch.push(InputEvent::new(
-            EV_ABS,
-            ABS_X,
-            (x.clamp(0.0, 1.0) * ABS_MAX as f32) as i32,
-        ));
-        batch.push(InputEvent::new(
-            EV_ABS,
-            ABS_Y,
-            (y.clamp(0.0, 1.0) * ABS_MAX as f32) as i32,
-        ));
+        self.push(EV_ABS, ABS_X, (x.clamp(0.0, 1.0) * ABS_MAX as f32) as i32);
+        self.push(EV_ABS, ABS_Y, (y.clamp(0.0, 1.0) * ABS_MAX as f32) as i32);
     }
-    fn absolute(&mut self, batch: &mut Vec<InputEvent>, x: u32, y: u32, w: u32, h: u32) {
-        self.absolute_norm(batch, x as f32 / w as f32, y as f32 / h as f32);
+    fn absolute(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        self.absolute_norm(x as f32 / w as f32, y as f32 / h as f32);
     }
-    fn relative(&mut self, batch: &mut Vec<InputEvent>, dx: f64, dy: f64) {
+    fn relative(&mut self, dx: f64, dy: f64) {
         if dx != 0.0 {
-            batch.push(InputEvent::new(EV_REL, REL_X, dx as i32));
+            self.push(EV_REL, REL_X, dx as i32);
         }
         if dy != 0.0 {
-            batch.push(InputEvent::new(EV_REL, REL_Y, dy as i32));
+            self.push(EV_REL, REL_Y, dy as i32);
         }
     }
-    fn button(&mut self, batch: &mut Vec<InputEvent>, code: u16, down: bool) {
-        batch.push(InputEvent::new(EV_KEY, code, i32::from(down)));
+    fn button(&mut self, code: u16, down: bool) {
+        self.push(EV_KEY, code, i32::from(down));
     }
-    fn scroll(
-        &mut self,
-        batch: &mut Vec<InputEvent>,
-        horizontal: bool,
-        ticks: f64,
-        _continuous: bool,
-    ) {
+    fn scroll(&mut self, horizontal: bool, ticks: f64, _continuous: bool) {
         let (hi_code, lo_code) = if horizontal {
             (REL_HWHEEL_HI_RES, REL_HWHEEL)
         } else {
@@ -168,7 +319,7 @@ impl PointerBackend for UinputPointer {
         };
         let hi_res = (ticks * 120.0).round().clamp(-14_400.0, 14_400.0) as i32;
         if hi_res != 0 {
-            batch.push(InputEvent::new(EV_REL, hi_code, hi_res));
+            self.push(EV_REL, hi_code, hi_res);
         }
         let rem = if horizontal {
             &mut self.scroll_rem_x
@@ -179,11 +330,12 @@ impl PointerBackend for UinputPointer {
         let whole = rem.trunc();
         if whole.abs() >= 1.0 {
             *rem -= whole;
-            batch.push(InputEvent::new(
-                EV_REL,
-                lo_code,
-                (whole as i32).clamp(-120, 120),
-            ));
+            self.push(EV_REL, lo_code, (whole as i32).clamp(-120, 120));
+        }
+    }
+    fn frame(&mut self) {
+        if let Some(dev) = &mut self.device {
+            dev.flush();
         }
     }
 }
@@ -689,7 +841,7 @@ impl NiriRayDrag {
 }
 
 pub struct VirtualInputDevice {
-    file: Option<File>,
+    keyboard: Option<UinputDevice>,
     pointer: Box<dyn PointerBackend>,
     outputs: HashMap<String, String>,
     rects: HashMap<String, LogicalMonitorRect>,
@@ -721,10 +873,6 @@ pub struct VirtualInputDevice {
     /// `None` when off.
     kde_touch: Option<HashMap<String, (Touchscreen, String)>>,
     long_press_min: Duration,
-    /// Coalesce all events of one input report into a single uinput write.
-    /// A click otherwise costs one write for the button, one per axis and one
-    /// for SYN_REPORT, adding avoidable syscall latency to the control path.
-    pending: Vec<InputEvent>,
 }
 
 impl VirtualInputDevice {
@@ -753,8 +901,8 @@ impl VirtualInputDevice {
         } else {
             None
         };
-        let file = Self::create_uinput(native.is_none() && x11.is_none())
-            .map_err(|e| warn!("uinput unavailable: {e}"))
+        let keyboard = UinputDevice::open_keyboard()
+            .map_err(|e| warn!("uinput keyboard unavailable: {e}"))
             .ok();
         let pointer: Box<dyn PointerBackend> = match (native, x11) {
             (Some(p), _) => {
@@ -768,11 +916,20 @@ impl VirtualInputDevice {
                 info!("desktop mouse uses X11 XTEST");
                 Box::new(p)
             }
-            (None, None) => Box::new(UinputPointer::default()),
+            (None, None) => match UinputPointer::open() {
+                Ok(p) => {
+                    info!("desktop mouse uses a dedicated uinput pointer");
+                    Box::new(p)
+                }
+                Err(e) => {
+                    warn!("uinput pointer unavailable: {e}");
+                    Box::new(UinputPointer::default())
+                }
+            },
         };
         let native_pointer = pointer.native();
         Self {
-            file,
+            keyboard,
             pointer,
             outputs: HashMap::new(),
             rects: HashMap::new(),
@@ -786,7 +943,6 @@ impl VirtualInputDevice {
             last_hover_aimed: false,
             joystick: JoystickScroller::from_env(),
             last_scroll_log: None,
-            pending: Vec::with_capacity(8),
             touch: (native_pointer && std::env::var_os("PICO_TOUCH_OUTPUT").is_some())
                 .then(|| {
                     Touchscreen::open()
@@ -931,117 +1087,34 @@ impl VirtualInputDevice {
         true
     }
 
-    fn create_uinput(mouse: bool) -> anyhow::Result<File> {
-        let file = OpenOptions::new().write(true).open("/dev/uinput")?;
-        let fd = file.as_raw_fd();
-
-        unsafe {
-            let ioctl_u = |req: libc::c_ulong, val: libc::c_int| -> anyhow::Result<()> {
-                if libc::ioctl(fd, req, val) < 0 {
-                    Err(std::io::Error::last_os_error().into())
-                } else {
-                    Ok(())
-                }
-            };
-
-            ioctl_u(UI_SET_EVBIT, EV_KEY as i32)?;
-            ioctl_u(UI_SET_EVBIT, EV_SYN as i32)?;
-            for key in 1..=MAX_REGISTERED_KEY {
-                let _ = ioctl_u(UI_SET_KEYBIT, key);
-            }
-            if mouse {
-                ioctl_u(UI_SET_EVBIT, EV_REL as i32)?;
-                ioctl_u(UI_SET_EVBIT, EV_ABS as i32)?;
-                for code in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
-                    ioctl_u(UI_SET_KEYBIT, code as i32)?;
-                }
-                ioctl_u(UI_SET_RELBIT, REL_X as i32)?;
-                ioctl_u(UI_SET_RELBIT, REL_Y as i32)?;
-                ioctl_u(UI_SET_RELBIT, REL_WHEEL as i32)?;
-                ioctl_u(UI_SET_RELBIT, REL_HWHEEL as i32)?;
-                ioctl_u(UI_SET_RELBIT, REL_WHEEL_HI_RES as i32)?;
-                ioctl_u(UI_SET_RELBIT, REL_HWHEEL_HI_RES as i32)?;
-
-                ioctl_u(UI_SET_ABSBIT, ABS_X as i32)?;
-                ioctl_u(UI_SET_ABSBIT, ABS_Y as i32)?;
-
-                for code in [ABS_X, ABS_Y] {
-                    let abs = UinputAbsSetup {
-                        code,
-                        absinfo: InputAbsinfo {
-                            value: 0,
-                            minimum: 0,
-                            maximum: ABS_MAX,
-                            fuzz: 0,
-                            flat: 0,
-                            resolution: 0,
-                        },
-                    };
-                    if libc::ioctl(fd, UI_ABS_SETUP, &abs as *const UinputAbsSetup) < 0 {
-                        return Err(std::io::Error::last_os_error().into());
-                    }
-                }
-            }
-            let mut name = [0u8; 80];
-            let label = b"PICO Connect Virtual Input";
-            name[..label.len()].copy_from_slice(label);
-            let setup = UinputSetup {
-                id: InputId {
-                    bustype: 0x06, // BUS_VIRTUAL
-                    vendor: 0x2D40,
-                    product: 0x0001,
-                    version: 1,
-                },
-                name,
-                ff_effects_max: 0,
-            };
-            if libc::ioctl(fd, UI_DEV_SETUP, &setup as *const UinputSetup) < 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            if libc::ioctl(fd, UI_DEV_CREATE) < 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-        }
-        Ok(file)
-    }
-
-    /// Queue one event: pointer events go to the pointer backend, everything else (keyboard)
-    /// into the uinput report.
+    /// Queue one event: pointer events go to the pointer backend, keyboard events to the
+    /// virtual keyboard device.
     fn emit(&mut self, type_: u16, code: u16, value: i32) {
         match (type_, code) {
-            (EV_KEY, BTN_LEFT | BTN_RIGHT | BTN_MIDDLE) => {
-                self.pointer.button(&mut self.pending, code, value != 0)
+            (EV_KEY, BTN_LEFT | BTN_RIGHT | BTN_MIDDLE) => self.pointer.button(code, value != 0),
+            (EV_REL, REL_HWHEEL | REL_WHEEL) => {
+                self.pointer
+                    .scroll(code == REL_HWHEEL, f64::from(value), false)
             }
-            (EV_REL, REL_HWHEEL | REL_WHEEL) => self.pointer.scroll(
-                &mut self.pending,
-                code == REL_HWHEEL,
-                f64::from(value),
-                false,
-            ),
-            (EV_REL, REL_X) => self.pointer.relative(&mut self.pending, value.into(), 0.),
-            (EV_REL, REL_Y) => self.pointer.relative(&mut self.pending, 0., value.into()),
-            _ => self.pending.push(InputEvent::new(type_, code, value)),
+            (EV_REL, REL_X) => self.pointer.relative(value.into(), 0.),
+            (EV_REL, REL_Y) => self.pointer.relative(0., value.into()),
+            _ => {
+                if let Some(kbd) = &mut self.keyboard {
+                    kbd.push(type_, code, value);
+                }
+            }
         }
     }
 
     fn sync(&mut self) {
         self.pointer.frame();
-        if self.pending.is_empty() {
-            return;
+        if let Some(kbd) = &mut self.keyboard {
+            kbd.flush();
         }
-        let Some(ref mut f) = self.file else {
-            self.pending.clear();
-            return;
-        };
-        self.pending.push(InputEvent::new(EV_SYN, SYN_REPORT, 0));
-        let report = encode_report(&self.pending);
-        let _ = f.write_all(report);
-        self.pending.clear();
     }
 
     fn move_abs_norm(&mut self, x_norm: f32, y_norm: f32) {
-        self.pointer
-            .absolute_norm(&mut self.pending, x_norm, y_norm);
+        self.pointer.absolute_norm(x_norm, y_norm);
     }
 
     /// uinput path: pick up a newer cached layout, and ask for a fresh one every 2 s.
@@ -1090,7 +1163,7 @@ impl VirtualInputDevice {
             }
             return false;
         };
-        self.pointer.absolute(&mut self.pending, px, py, w, h);
+        self.pointer.absolute(px, py, w, h);
         true
     }
 
@@ -1119,8 +1192,7 @@ impl VirtualInputDevice {
         if !ticks.is_finite() || ticks.abs() < 1e-4 {
             return;
         }
-        self.pointer
-            .scroll(&mut self.pending, horizontal, ticks, continuous);
+        self.pointer.scroll(horizontal, ticks, continuous);
     }
 
     pub fn release_buttons(&mut self) {
@@ -1803,8 +1875,7 @@ impl VirtualInputDevice {
                     .as_ref()
                     .filter(|r| r.x != 0. || r.y != 0. || r.z != 0.)
                 {
-                    self.pointer
-                        .relative(&mut self.pending, rel.x.into(), rel.y.into());
+                    self.pointer.relative(rel.x.into(), rel.y.into());
                     if rel.z.is_finite() && rel.z != 0.0 {
                         self.joystick.note_native_scroll(Instant::now());
                         self.emit_scroll_ticks(false, f64::from(rel.z), false);
@@ -1841,16 +1912,6 @@ impl VirtualInputDevice {
                 }
             }
             _ => {}
-        }
-    }
-}
-
-impl Drop for VirtualInputDevice {
-    fn drop(&mut self) {
-        if let Some(ref f) = self.file {
-            unsafe {
-                let _ = libc::ioctl(f.as_raw_fd(), UI_DEV_DESTROY);
-            }
         }
     }
 }
@@ -2210,9 +2271,15 @@ fn joystick_scroller_respects_native_suppression_and_staleness() {
 #[test]
 fn input_device_wheel_keycode_101_does_not_click_left_button() {
     use crate::proto::ps_rpc::Vector;
+    use std::io::Read;
+    use std::os::fd::{FromRawFd, IntoRawFd};
+
+    let (tx, mut rx) = std::os::unix::net::UnixStream::pair().unwrap();
     let mut dev = VirtualInputDevice {
-        file: None,
-        pointer: Box::new(UinputPointer::default()),
+        keyboard: None,
+        pointer: Box::new(UinputPointer::from_file(unsafe {
+            File::from_raw_fd(tx.into_raw_fd())
+        })),
         outputs: HashMap::new(),
         rects: HashMap::new(),
         bounds: None,
@@ -2232,7 +2299,6 @@ fn input_device_wheel_keycode_101_does_not_click_left_button() {
         ax_held: 0,
         kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
-        pending: Vec::new(),
     };
     let ev = InputDeviceEvent {
         r#type: InputDeviceType::KInputDeviceMouse as i32,
@@ -2247,11 +2313,12 @@ fn input_device_wheel_keycode_101_does_not_click_left_button() {
     };
     dev.handle_input_device(&ev);
     assert!(dev.joystick.last_native_scroll.is_some());
-    assert!(
-        !dev.pending
-            .iter()
-            .any(|e| e.type_ == EV_KEY && e.code == BTN_LEFT)
-    );
+    drop(dev);
+    let mut buf = Vec::new();
+    rx.read_to_end(&mut buf).unwrap();
+    let evs: Vec<_> = decode_reports(&buf).collect();
+    assert!(evs.contains(&(EV_REL, REL_WHEEL, -2)), "{evs:?}");
+    assert!(!evs.iter().any(|&(t, c, _)| t == EV_KEY && c == BTN_LEFT));
 }
 
 #[cfg(test)]
@@ -2275,7 +2342,9 @@ fn emulate_events(events: &[InputDeviceEvent]) -> Vec<Vec<(u16, u16, i32)>> {
 
     let (tx, mut rx) = std::os::unix::net::UnixStream::pair().unwrap();
     let mut dev = VirtualInputDevice {
-        file: Some(unsafe { File::from_raw_fd(std::os::unix::io::IntoRawFd::into_raw_fd(tx)) }),
+        keyboard: Some(UinputDevice::from_file(unsafe {
+            File::from_raw_fd(std::os::unix::io::IntoRawFd::into_raw_fd(tx))
+        })),
         pointer: Box::new(UinputPointer::default()),
         outputs: HashMap::new(),
         rects: HashMap::new(),
@@ -2296,7 +2365,6 @@ fn emulate_events(events: &[InputDeviceEvent]) -> Vec<Vec<(u16, u16, i32)>> {
         ax_held: 0,
         kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
-        pending: Vec::new(),
     };
     for ev in events {
         dev.handle_input_device(ev);
@@ -2401,7 +2469,7 @@ fn headset_apple_keyboard_keys_are_fully_translated() {
 #[test]
 fn every_key_the_headset_ime_can_send_maps_to_a_registered_uinput_key() {
     use crate::proto::ps_rpc::pico_connect::InputDeviceType as T;
-    // The uinput device registers EV_KEY bits 1..=248 only (see `create_uinput`).
+    // The uinput keyboard registers EV_KEY bits 1..=248 only (see `UinputDevice::open_keyboard`).
     for kind in [T::KInputDeviceKeyboardWindows, T::KInputDeviceKeyboardApple] {
         for kc in 0..256 {
             if let Some(key) = map_basic_keycode(kind, kc) {
@@ -2461,8 +2529,10 @@ fn emulate_frames(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, u16, i32
     TEST_NOW.with(|c| c.set(t0));
     let (tx, mut rx) = std::os::unix::net::UnixStream::pair().unwrap();
     let mut dev = VirtualInputDevice {
-        file: Some(unsafe { File::from_raw_fd(tx.into_raw_fd()) }),
-        pointer: Box::new(UinputPointer::default()),
+        keyboard: None,
+        pointer: Box::new(UinputPointer::from_file(unsafe {
+            File::from_raw_fd(tx.into_raw_fd())
+        })),
         outputs: HashMap::from([("1".to_string(), "DP-1".to_string())]),
         rects: HashMap::from([(
             "DP-1".to_string(),
@@ -2498,7 +2568,6 @@ fn emulate_frames(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, u16, i32
         ax_held: 0,
         kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
-        pending: Vec::new(),
     };
     dev.set_layout(&[DisplayInfo {
         display_id: "1".to_string(),
@@ -2619,15 +2688,21 @@ fn cancelling_a_press_does_not_click() {
 
 #[cfg(test)]
 #[test]
-fn kde_uinput_path_carries_pointer_and_keyboard_together() {
+fn kde_uinput_path_isolates_pointer_and_keyboard_devices() {
     use crate::proto::ps_rpc::pico_connect::{DisplayType, Resolution};
     use std::os::fd::{FromRawFd, IntoRawFd};
 
-    // KDE / X11: no Wayland virtual pointer, so mouse *and* keyboard share one uinput device.
-    let (tx, mut rx) = std::os::unix::net::UnixStream::pair().unwrap();
+    // KDE / fallback: mouse and keyboard use dedicated uinput devices so keyboard
+    // remappers never see pointer axes/buttons on the keyboard device.
+    let (kbd_tx, mut kbd_rx) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (ptr_tx, mut ptr_rx) = std::os::unix::net::UnixStream::pair().unwrap();
     let mut dev = VirtualInputDevice {
-        file: Some(unsafe { File::from_raw_fd(tx.into_raw_fd()) }),
-        pointer: Box::new(UinputPointer::default()),
+        keyboard: Some(UinputDevice::from_file(unsafe {
+            File::from_raw_fd(kbd_tx.into_raw_fd())
+        })),
+        pointer: Box::new(UinputPointer::from_file(unsafe {
+            File::from_raw_fd(ptr_tx.into_raw_fd())
+        })),
         outputs: HashMap::new(),
         rects: HashMap::new(),
         bounds: None,
@@ -2647,7 +2722,6 @@ fn kde_uinput_path_carries_pointer_and_keyboard_together() {
         ax_held: 0,
         kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
-        pending: Vec::new(),
     };
     dev.set_layout(&[DisplayInfo {
         display_id: "1".to_string(),
@@ -2668,28 +2742,30 @@ fn kde_uinput_path_carries_pointer_and_keyboard_together() {
         normalized_y: 0.75,
         ..Default::default()
     });
-    // A keyboard key must reach the same device.
+    // Keyboard events must go only to the keyboard device, never the pointer device.
     dev.handle_input_device(&key_event(
         InputDeviceType::KInputDeviceKeyboardWindows,
         0x41,
         true,
     ));
     drop(dev);
-    let mut buf = Vec::new();
-    std::io::Read::read_to_end(&mut rx, &mut buf).unwrap();
-    let evs: Vec<(u16, u16, i32)> = decode_reports(&buf).collect();
-    assert!(
-        evs.contains(&(EV_ABS, ABS_X, (0.25 * ABS_MAX as f32) as i32)),
-        "pointer must move over uinput on KDE: {evs:?}"
+
+    let mut ptr_buf = Vec::new();
+    std::io::Read::read_to_end(&mut ptr_rx, &mut ptr_buf).unwrap();
+    let ptr_evs: Vec<(u16, u16, i32)> = decode_reports(&ptr_buf).collect();
+    assert_eq!(
+        ptr_evs,
+        vec![
+            (EV_ABS, ABS_X, (0.25 * ABS_MAX as f32) as i32),
+            (EV_ABS, ABS_Y, (0.75 * ABS_MAX as f32) as i32),
+            (EV_SYN, SYN_REPORT, 0),
+        ]
     );
-    assert!(
-        evs.contains(&(EV_ABS, ABS_Y, (0.75 * ABS_MAX as f32) as i32)),
-        "pointer must move over uinput on KDE: {evs:?}"
-    );
-    assert!(
-        evs.contains(&(EV_KEY, 30, 1)),
-        "keyboard must reach the same uinput device on KDE: {evs:?}"
-    );
+
+    let mut kbd_buf = Vec::new();
+    std::io::Read::read_to_end(&mut kbd_rx, &mut kbd_buf).unwrap();
+    let kbd_evs: Vec<(u16, u16, i32)> = decode_reports(&kbd_buf).collect();
+    assert_eq!(kbd_evs, vec![(EV_KEY, 30, 1), (EV_SYN, SYN_REPORT, 0)]);
 }
 
 #[cfg(test)]
@@ -2790,7 +2866,7 @@ fn kde_virtual_display_and_unmapped_uinput_aim_succeed() {
     );
 
     let mut uinput_dev = VirtualInputDevice {
-        file: None,
+        keyboard: None,
         pointer: Box::new(UinputPointer::default()),
         outputs: HashMap::new(),
         rects,
@@ -2811,7 +2887,6 @@ fn kde_virtual_display_and_unmapped_uinput_aim_succeed() {
         ax_held: 0,
         kde_touch: None,
         long_press_min: LONG_PRESS_MIN,
-        pending: Vec::new(),
     };
     assert!(uinput_dev.aim("", 0.5, 0.5));
     assert!(uinput_dev.aim("unknown", 0.25, 0.75));
@@ -2992,12 +3067,12 @@ pub(crate) mod niri_drag_tests {
         fn native(&self) -> bool {
             self.native
         }
-        fn absolute_norm(&mut self, _: &mut Vec<InputEvent>, _: f32, _: f32) {}
-        fn absolute(&mut self, _: &mut Vec<InputEvent>, x: u32, y: u32, _: u32, _: u32) {
+        fn absolute_norm(&mut self, _: f32, _: f32) {}
+        fn absolute(&mut self, x: u32, y: u32, _: u32, _: u32) {
             self.ops.lock().unwrap().push(Op::Aim(x, y));
         }
-        fn relative(&mut self, _: &mut Vec<InputEvent>, _: f64, _: f64) {}
-        fn button(&mut self, _: &mut Vec<InputEvent>, code: u16, down: bool) {
+        fn relative(&mut self, _: f64, _: f64) {}
+        fn button(&mut self, code: u16, down: bool) {
             // The real virtual pointer does not send duplicate button transitions.
             let bit = 1 << (code - BTN_LEFT);
             if self.native {
@@ -3013,7 +3088,7 @@ pub(crate) mod niri_drag_tests {
                 _ => {}
             }
         }
-        fn scroll(&mut self, _: &mut Vec<InputEvent>, _: bool, _: f64, _: bool) {}
+        fn scroll(&mut self, _: bool, _: f64, _: bool) {}
         fn frame(&mut self) {
             self.ops.lock().unwrap().push(Op::Frame);
         }
@@ -3043,7 +3118,7 @@ pub(crate) mod niri_drag_tests {
         ]);
         let bounds = LayoutBounds::from_rects(&rects);
         let dev = VirtualInputDevice {
-            file: None,
+            keyboard: None,
             pointer: Box::new(PointerRecorder {
                 native,
                 held: 0,
@@ -3071,7 +3146,6 @@ pub(crate) mod niri_drag_tests {
             ax_held: 0,
             kde_touch: None,
             long_press_min: LONG_PRESS_MIN,
-            pending: Vec::new(),
         };
         (dev, ops)
     }

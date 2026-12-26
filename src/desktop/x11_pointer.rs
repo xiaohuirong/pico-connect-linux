@@ -1,6 +1,6 @@
 //! Send absolute motion and button changes over one ordered XTEST connection.
 //! Xorg/libinput can expose a mixed REL/ABS uinput mouse as relative-only.
-use super::input::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, InputEvent};
+use super::input::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use super::pointer::PointerBackend;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, MOTION_NOTIFY_EVENT};
@@ -59,7 +59,7 @@ impl PointerBackend for X11Pointer {
         false
     }
 
-    fn absolute_norm(&mut self, _: &mut Vec<InputEvent>, x: f32, y: f32) {
+    fn absolute_norm(&mut self, x: f32, y: f32) {
         if x.is_finite() && y.is_finite() {
             let px = |v: f32, size: u16| {
                 (v.clamp(0., 1.) * f32::from(size.saturating_sub(1))).round() as i16
@@ -73,16 +73,16 @@ impl PointerBackend for X11Pointer {
         }
     }
 
-    fn absolute(&mut self, _: &mut Vec<InputEvent>, x: u32, y: u32, _: u32, _: u32) {
+    fn absolute(&mut self, x: u32, y: u32, _: u32, _: u32) {
         let px = |v: u32| v.min(i16::MAX as u32) as i16;
         self.send(MOTION_NOTIFY_EVENT, 0, px(x), px(y));
     }
 
-    fn relative(&mut self, _: &mut Vec<InputEvent>, dx: f64, dy: f64) {
+    fn relative(&mut self, dx: f64, dy: f64) {
         self.send(MOTION_NOTIFY_EVENT, 1, dx.round() as i16, dy.round() as i16);
     }
 
-    fn button(&mut self, _: &mut Vec<InputEvent>, code: u16, down: bool) {
+    fn button(&mut self, code: u16, down: bool) {
         let id = match code {
             BTN_LEFT => 1,
             BTN_MIDDLE => 2,
@@ -96,7 +96,7 @@ impl PointerBackend for X11Pointer {
         self.remainder = [0.; 2];
     }
 
-    fn scroll(&mut self, _: &mut Vec<InputEvent>, horizontal: bool, ticks: f64, _: bool) {
+    fn scroll(&mut self, horizontal: bool, ticks: f64, _: bool) {
         if !ticks.is_finite() {
             return;
         }
