@@ -68,7 +68,8 @@ org.freedesktop.impl.portal.ScreenCast=wlr
 PICO_WAYFIRE_EXPERIMENTAL_VIRTUAL=1 pico-connect-gui
 ```
 
-在头显里创建虚拟屏并确认授权。此模式单独保存恢复令牌。
+在头显里创建虚拟屏并确认授权。如需重新授权，删除 `$XDG_DATA_HOME` 下的
+`pico-connect-linux/wayfire_virtual_restore_token`（默认位于 `~/.local/share` 下）。
 
 后端重启后，请关闭受影响的头显窗口，再创建虚拟屏。客户端可以清理它在同一
 Wayfire 会话中记录过的输出。授权期间中断所留下的输出需要后端支持恢复清理。

@@ -206,6 +206,15 @@ impl OutputRegistry {
         Ok(registry)
     }
 
+    pub(super) async fn lock_layout(&self) -> MutexGuard<'_, ()> {
+        self.layout.lock().await
+    }
+
+    pub(super) fn was_replaced(&self) -> bool {
+        IpcSocket::read(self.socket.path.clone())
+            .is_ok_and(|socket| socket.identity != self.socket.identity)
+    }
+
     fn marker(&self, id: u64) -> PathBuf {
         self.directory.join(format!("{id}.output"))
     }
@@ -275,87 +284,51 @@ impl OutputRegistry {
     }
 }
 
-/// Serialize layout changes while the portal creates or removes an output.
-pub(super) struct PortalLayout<'a> {
-    registry: &'a Arc<OutputRegistry>,
-    _guard: MutexGuard<'a, ()>,
+/// Original output positions, captured while holding the registry's layout lock.
+pub(super) struct PortalLayout {
     outputs: Vec<Output>,
 }
 
-impl<'a> PortalLayout<'a> {
-    pub(super) async fn capture(registry: &'a Arc<OutputRegistry>) -> Result<Self> {
-        let guard = registry.layout.lock().await;
-        let outputs = output_layout(&registry.socket).await?;
+impl PortalLayout {
+    pub(super) async fn capture(registry: &OutputRegistry) -> Result<Self> {
         Ok(Self {
-            registry,
-            _guard: guard,
-            outputs,
+            outputs: output_layout(&registry.socket).await?,
         })
     }
 
-    pub(super) async fn add_portal_output(
+    pub(super) async fn identify_portal_output(
         &self,
-        display: &mut DisplayInfo,
-    ) -> Result<HeadlessOutput> {
-        let current = output_layout(&self.registry.socket).await?;
-        let output = current
-            .iter()
+        registry: &Arc<OutputRegistry>,
+        name: &str,
+    ) -> Result<Option<HeadlessOutput>> {
+        let current = output_layout(&registry.socket).await?;
+        Ok(current
+            .into_iter()
             .find(|output| {
-                output.name == display.display_name
-                    && !self.outputs.iter().any(|old| old.id == output.id)
+                output.name == name && !self.outputs.iter().any(|old| old.id == output.id)
             })
-            .context("patched Wayfire portal did not identify a new compositor output")?;
-        display.origin_x = output.geometry.x;
-        display.origin_y = output.geometry.y;
-        if let Err(error) = place_output(display, output, &self.outputs, &current).await {
-            tracing::warn!(%error, "could not place the Wayfire portal output");
-        }
-        Ok(HeadlessOutput {
-            registry: self.registry.clone(),
-            id: output.id,
-            name: output.name.clone(),
-        })
+            .map(|output| HeadlessOutput {
+                registry: registry.clone(),
+                id: output.id,
+                name: output.name,
+            }))
     }
 
-    pub(super) async fn remove_portal_output(
+    pub(super) async fn place_portal_output(
         &self,
         output: &HeadlessOutput,
-        wait: bool,
+        display: &mut DisplayInfo,
     ) -> Result<()> {
-        ensure!(
-            Arc::ptr_eq(self.registry, &output.registry),
-            "Wayfire output belongs to another compositor"
-        );
-        let socket = &self.registry.socket;
-        let current = if wait {
-            match tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
-                    let outputs = output_layout(socket).await?;
-                    if !outputs
-                        .iter()
-                        .any(|o| o.id == output.id && o.name == output.name)
-                    {
-                        return Ok::<_, anyhow::Error>(outputs);
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            })
-            .await
-            {
-                Ok(result) => result?,
-                Err(_) => output_layout(socket).await?,
-            }
-        } else {
-            output_layout(socket).await?
-        };
-        // If the portal left the output behind, destroy it only through its verified record.
-        self.registry
-            .destroy(output.id, &output.name, &current)
-            .await
+        let current = output_layout(&output.registry.socket).await?;
+        let found = current
+            .iter()
+            .find(|found| found.id == output.id && found.name == output.name)
+            .context("Wayfire portal output disappeared before placement")?;
+        place_output(display, found, &self.outputs, &current).await
     }
 
-    pub(super) async fn restore(&self) -> Result<()> {
-        let outputs = output_layout(&self.registry.socket).await?;
+    pub(super) async fn restore(&self, registry: &OutputRegistry) -> Result<()> {
+        let outputs = output_layout(&registry.socket).await?;
         apply_layout(&layout_changes(&self.outputs, &outputs)).await?;
         Ok(())
     }
@@ -453,6 +426,33 @@ impl HeadlessOutput {
             .context("new Wayfire virtual output is missing from the layout")?;
 
         place_output(display, new_output, previous, &current).await
+    }
+
+    /// Remove an output known to belong to this session. The caller holds the layout lock.
+    pub(super) async fn remove_portal_output(&self, wait: bool) -> Result<()> {
+        let socket = &self.registry.socket;
+        let current = if wait {
+            match tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let outputs = output_layout(socket).await?;
+                    if !outputs
+                        .iter()
+                        .any(|o| o.id == self.id && o.name == self.name)
+                    {
+                        return Ok::<_, anyhow::Error>(outputs);
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            {
+                Ok(result) => result?,
+                Err(_) => output_layout(socket).await?,
+            }
+        } else {
+            output_layout(socket).await?
+        };
+        self.registry.destroy(self.id, &self.name, &current).await
     }
 
     pub(super) async fn close(&self) -> Result<()> {

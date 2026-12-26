@@ -21,6 +21,7 @@ use ashpd::desktop::screencast::{
     StartCastOptions,
 };
 use ashpd::desktop::{CreateSessionOptions, PersistMode, Session};
+use ashpd::zbus;
 use tokio::sync::{Mutex, Notify, broadcast, watch};
 use tracing::{info, warn};
 
@@ -114,6 +115,19 @@ struct PhysicalPortalState {
     displays: Vec<DisplayInfo>,
 }
 
+enum WayfirePortalOutput {
+    /// The stream identified its output, but Wayfire IPC has not returned its ID yet.
+    Named(String),
+    Identified(HeadlessOutput),
+}
+
+struct WayfirePortalCleanup {
+    registry: Arc<OutputRegistry>,
+    session: Option<Arc<Session<Screencast>>>,
+    output: Option<WayfirePortalOutput>,
+    layout: Option<wayfire::PortalLayout>,
+}
+
 #[derive(Clone)]
 pub struct VirtualDisplayManager {
     inner: Arc<Mutex<HashMap<String, ActiveVirtualDisplay>>>,
@@ -124,7 +138,7 @@ pub struct VirtualDisplayManager {
     wayfire_capture: Arc<Mutex<()>>,
     wayfire_virtual_creation: Arc<Mutex<()>>,
     wayfire_outputs: Arc<RwLock<Option<Arc<OutputRegistry>>>>,
-    pending_wayfire_portal_outputs: Arc<Mutex<HashMap<String, HeadlessOutput>>>,
+    pending_wayfire_portal_cleanup: Arc<Mutex<HashMap<String, WayfirePortalCleanup>>>,
     portal_input: Option<(
         Arc<RwLock<RuntimeState>>,
         broadcast::Sender<TrackingControlCmd>,
@@ -146,7 +160,7 @@ impl Default for VirtualDisplayManager {
             wayfire_capture: Arc::new(Mutex::new(())),
             wayfire_virtual_creation: Arc::new(Mutex::new(())),
             wayfire_outputs: Arc::new(RwLock::new(None)),
-            pending_wayfire_portal_outputs: Arc::new(Mutex::new(HashMap::new())),
+            pending_wayfire_portal_cleanup: Arc::new(Mutex::new(HashMap::new())),
             portal_input: None,
             shared: Arc::new(watch::channel(None).0),
             next_id: Arc::new(AtomicU64::new(1)),
@@ -755,15 +769,19 @@ impl VirtualDisplayManager {
         width: u32,
         height: u32,
     ) -> Result<(DisplayInfo, Option<u32>)> {
-        let proxy = Screencast::new().await?;
-        anyhow::ensure!(
-            proxy
-                .available_source_types()
-                .await?
-                .contains(SourceType::VIRTUAL),
-            "experimental Wayfire virtual displays require VIRTUAL support in the ScreenCast backend"
-        );
+        let deadline = tokio::time::Instant::now() + wayfire::CHOOSER_TIMEOUT;
+        let proxy = tokio::time::timeout_at(deadline, async {
+            let proxy = Screencast::new().await?;
+            anyhow::ensure!(
+                proxy.available_source_types().await?.contains(SourceType::VIRTUAL),
+                "experimental Wayfire virtual displays require VIRTUAL support in the ScreenCast backend"
+            );
+            Ok::<_, anyhow::Error>(proxy)
+        })
+        .await
+        .context("waiting for the Wayfire ScreenCast portal")??;
         let registry = self.wayfire_output_registry().await?;
+        let _layout_guard = registry.lock_layout().await;
         let layout = wayfire::PortalLayout::capture(&registry).await?;
         let token_path =
             restore_token_path().map(|p| p.with_file_name("wayfire_virtual_restore_token"));
@@ -773,11 +791,16 @@ impl VirtualDisplayManager {
             .filter(|token| !token.trim().is_empty());
         // A rejected restore token can still open the chooser.
         let _guard = self.portal_dialog(true);
-        let session = proxy
-            .create_session(CreateSessionOptions::default())
-            .await?;
+        let session = Arc::new(
+            tokio::time::timeout_at(
+                deadline,
+                proxy.create_session(CreateSessionOptions::default()),
+            )
+            .await
+            .context("creating the Wayfire virtual ScreenCast session")??,
+        );
         let mut portal_output = None;
-        let result = tokio::time::timeout(wayfire::CHOOSER_TIMEOUT, async {
+        let result = tokio::time::timeout_at(deadline, async {
             proxy
                 .select_sources(
                     &session,
@@ -797,14 +820,21 @@ impl VirtualDisplayManager {
             let [stream] = streams.streams() else {
                 anyhow::bail!("expected one Wayfire virtual stream");
             };
-            anyhow::ensure!(
-                stream.source_type() == Some(SourceType::VIRTUAL),
-                "expected a virtual source"
-            );
             let name = stream
                 .id()
                 .filter(|id| !id.is_empty())
                 .context("patched backend did not report the output name")?;
+            portal_output = Some(WayfirePortalOutput::Named(name.to_owned()));
+            let output = layout
+                .identify_portal_output(&registry, name)
+                .await?
+                .context("patched Wayfire portal did not identify a new compositor output")?;
+            portal_output = Some(WayfirePortalOutput::Identified(output.clone()));
+            output.record()?;
+            anyhow::ensure!(
+                stream.source_type() == Some(SourceType::VIRTUAL),
+                "expected a virtual source"
+            );
             let node_id = stream.pipe_wire_node_id();
             anyhow::ensure!(node_id != 0, "Wayfire portal returned no PipeWire node");
             let (width, height) = stream.size().unwrap_or((width as i32, height as i32));
@@ -817,6 +847,7 @@ impl VirtualDisplayManager {
                 display_id: display_id.clone(),
                 display_type: DisplayType::KDisplayTypePicoVirtual as i32,
                 display_name: name.to_owned(),
+                // The Wayfire headless output mode is 60 Hz.
                 refresh_rate_khz: 60_000,
                 connected: true,
                 capturable: Some(true),
@@ -824,22 +855,19 @@ impl VirtualDisplayManager {
                 resolution_list: vec![resolution],
                 ..Default::default()
             };
-            let output = layout.add_portal_output(&mut info).await?;
-            let recorded = output.record();
-            portal_output = Some(output);
-            recorded?;
+            layout.place_portal_output(&output, &mut info).await?;
             if let (Some(path), Some(token)) = (token_path.as_deref(), streams.restore_token())
                 && let Err(error) = save_wayfire_virtual_token(path, token)
             {
                 warn!(%error, "could not save the experimental Wayfire restore token");
             }
-            Ok((info, node_id))
+            Ok((info, node_id, output))
         })
         .await
-        .context("waiting for Wayfire virtual display authorization")
+        .context("setting up the Wayfire virtual display")
         .and_then(|result| result);
         match result {
-            Ok((info, node_id)) => {
+            Ok((info, node_id, output)) => {
                 self.inner.lock().await.insert(
                     display_id.clone(),
                     ActiveVirtualDisplay {
@@ -847,23 +875,27 @@ impl VirtualDisplayManager {
                         pipewire_node_id: node_id,
                         info: info.clone(),
                         proxy: Some(Arc::new(proxy)),
-                        session: Some(Arc::new(session)),
+                        session: Some(session),
                         hyprland_output: None,
                         wayfire_output: None,
-                        wayfire_portal_output: portal_output,
+                        wayfire_portal_output: Some(output),
                     },
                 );
                 Ok((info, Some(node_id)))
             }
             Err(error) => {
-                let closed = Self::close_experimental_session(&session).await;
-                self.finish_wayfire_portal_close(
-                    &display_id,
-                    &layout,
-                    portal_output.as_ref(),
-                    closed,
-                )
-                .await;
+                let cleanup = WayfirePortalCleanup {
+                    registry: registry.clone(),
+                    session: Some(session),
+                    output: portal_output,
+                    layout: Some(layout),
+                };
+                if self
+                    .finish_wayfire_portal_cleanup(&display_id, cleanup)
+                    .await
+                {
+                    self.schedule_wayfire_portal_cleanup();
+                }
                 Err(error)
             }
         }
@@ -872,6 +904,16 @@ impl VirtualDisplayManager {
     async fn close_experimental_session(session: &Session<Screencast>) -> bool {
         match tokio::time::timeout(Duration::from_secs(3), session.close()).await {
             Ok(Ok(())) => return true,
+            // A timed-out Close can finish before the retry reaches the portal.
+            Ok(Err(ashpd::Error::Zbus(zbus::Error::MethodError(name, _, _))))
+                if matches!(
+                    name.as_str(),
+                    "org.freedesktop.DBus.Error.UnknownObject"
+                        | "org.freedesktop.DBus.Error.UnknownMethod"
+                ) =>
+            {
+                return true;
+            }
             Ok(Err(e)) => warn!(%e, "could not close the Wayfire virtual ScreenCast session"),
             Err(_) => warn!("timed out closing the Wayfire virtual ScreenCast session"),
         }
@@ -960,12 +1002,12 @@ impl VirtualDisplayManager {
         let display = self.inner.lock().await.remove(display_id);
         let Some(mut display) = display else {
             let pending = self
-                .pending_wayfire_portal_outputs
+                .pending_wayfire_portal_cleanup
                 .lock()
                 .await
                 .remove(display_id);
-            if let Some(output) = pending {
-                self.close_wayfire_portal_output(display_id, output, None)
+            if let Some(cleanup) = pending {
+                self.retry_one_wayfire_portal_cleanup(display_id, cleanup)
                     .await;
                 return true;
             }
@@ -988,72 +1030,111 @@ impl VirtualDisplayManager {
     async fn close_virtual_portal(&self, display: &mut ActiveVirtualDisplay) {
         let session = display.session.take();
         if let Some(output) = display.wayfire_portal_output.take() {
-            self.close_wayfire_portal_output(&display.display_id, output, session.as_deref())
-                .await;
+            let cleanup = WayfirePortalCleanup {
+                registry: output.registry().clone(),
+                session,
+                output: Some(WayfirePortalOutput::Identified(output)),
+                layout: None,
+            };
+            if self
+                .retry_one_wayfire_portal_cleanup(&display.display_id, cleanup)
+                .await
+            {
+                self.schedule_wayfire_portal_cleanup();
+            }
         } else if let Some(session) = session {
             let _ = session.close().await;
         }
     }
 
-    async fn close_wayfire_portal_output(
+    /// Run with the compositor layout lock held. Return whether work remains queued.
+    async fn finish_wayfire_portal_cleanup(
         &self,
         display_id: &str,
-        output: HeadlessOutput,
-        session: Option<&Session<Screencast>>,
-    ) {
-        let layout = wayfire::PortalLayout::capture(output.registry()).await;
-        let closed = match session {
-            Some(session) => Self::close_experimental_session(session).await,
-            None => false,
+        mut cleanup: WayfirePortalCleanup,
+    ) -> bool {
+        if cleanup.registry.was_replaced() {
+            cleanup.output = None;
+            cleanup.layout = None;
+        }
+        if cleanup.layout.is_none() && cleanup.output.is_some() {
+            match wayfire::PortalLayout::capture(&cleanup.registry).await {
+                Ok(layout) => cleanup.layout = Some(layout),
+                Err(error) => {
+                    warn!(id = display_id, %error, "could not capture the Wayfire layout before cleanup");
+                }
+            }
+        }
+
+        let closed = if let Some(session) = &cleanup.session {
+            Self::close_experimental_session(session).await
+        } else {
+            false
         };
-        match layout {
-            Ok(layout) => {
-                self.finish_wayfire_portal_close(display_id, &layout, Some(&output), closed)
-                    .await;
-            }
-            Err(error) => {
-                self.defer_wayfire_portal_cleanup(display_id, &output, error)
-                    .await
-            }
+        if closed {
+            cleanup.session = None;
         }
-    }
 
-    async fn finish_wayfire_portal_close(
-        &self,
-        display_id: &str,
-        layout: &wayfire::PortalLayout<'_>,
-        output: Option<&HeadlessOutput>,
-        wait: bool,
-    ) {
-        if let Some(output) = output
-            && let Err(error) = layout.remove_portal_output(output, wait).await
-        {
-            self.defer_wayfire_portal_cleanup(display_id, output, error)
-                .await;
+        let mut restored = true;
+        if let Some(layout) = &cleanup.layout {
+            if let Some(WayfirePortalOutput::Named(name)) = &cleanup.output {
+                match layout.identify_portal_output(&cleanup.registry, name).await {
+                    Ok(output) => cleanup.output = output.map(WayfirePortalOutput::Identified),
+                    Err(error) => {
+                        warn!(id = display_id, %error, "could not identify the Wayfire output during cleanup")
+                    }
+                }
+            }
+            if let Some(WayfirePortalOutput::Identified(output)) = &cleanup.output {
+                match output.remove_portal_output(closed).await {
+                    Ok(()) => cleanup.output = None,
+                    Err(error) => {
+                        warn!(id = display_id, %error, "could not remove the Wayfire portal output")
+                    }
+                }
+            }
+            // A later session close or output removal can move other outputs again. Keep
+            // the original snapshot for those retries even if this restoration succeeds.
+            if let Err(error) = layout.restore(&cleanup.registry).await {
+                warn!(id = display_id, %error, "could not restore the Wayfire output layout");
+                restored = false;
+            }
         }
-        // Even a cancelled chooser can have created and removed a compositor output.
-        if let Err(error) = layout.restore().await {
-            warn!(id = display_id, %error, "could not restore the Wayfire output layout");
-        }
-    }
 
-    async fn defer_wayfire_portal_cleanup(
-        &self,
-        display_id: &str,
-        output: &HeadlessOutput,
-        error: anyhow::Error,
-    ) {
-        warn!(id = display_id, %error, "could not remove Wayfire portal output; keeping it for cleanup");
-        self.pending_wayfire_portal_outputs
+        if cleanup.session.is_none() && cleanup.output.is_none() && restored {
+            return false;
+        }
+        self.pending_wayfire_portal_cleanup
             .lock()
             .await
-            .insert(display_id.to_owned(), output.clone());
+            .insert(display_id.to_owned(), cleanup);
+        true
+    }
+
+    async fn retry_one_wayfire_portal_cleanup(
+        &self,
+        display_id: &str,
+        cleanup: WayfirePortalCleanup,
+    ) -> bool {
+        let registry = cleanup.registry.clone();
+        let _layout_guard = registry.lock_layout().await;
+        self.finish_wayfire_portal_cleanup(display_id, cleanup)
+            .await
+    }
+
+    fn schedule_wayfire_portal_cleanup(&self) {
+        let manager = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let _creation = manager.wayfire_virtual_creation.lock().await;
+            manager.retry_wayfire_portal_cleanup().await;
+        });
     }
 
     async fn retry_wayfire_portal_cleanup(&self) {
-        let pending = std::mem::take(&mut *self.pending_wayfire_portal_outputs.lock().await);
-        for (id, output) in pending {
-            self.close_wayfire_portal_output(&id, output, None).await;
+        let pending = std::mem::take(&mut *self.pending_wayfire_portal_cleanup.lock().await);
+        for (id, cleanup) in pending {
+            self.retry_one_wayfire_portal_cleanup(&id, cleanup).await;
         }
     }
 

@@ -74,8 +74,9 @@ PICO Connect GUI, run the following command.
 PICO_WAYFIRE_EXPERIMENTAL_VIRTUAL=1 pico-connect-gui
 ```
 
-Create a virtual display in the headset and approve it when prompted. This mode
-stores its restore token separately.
+Create a virtual display in the headset and approve it when prompted. To prompt
+again, remove `pico-connect-linux/wayfire_virtual_restore_token` from
+`$XDG_DATA_HOME` (defaults to `~/.local/share`).
 
 After a backend restart, close the affected headset window and create a new
 virtual display. The client can clean up outputs it recorded in the same Wayfire
